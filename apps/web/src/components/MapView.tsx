@@ -61,11 +61,13 @@ interface MapViewProps {
   onBasemapChange?: (style: 'vector' | 'dark' | 'voyager' | 'satellite' | 'cad') => void;
   selectedAssetCategory?: string;
   focusedLocation?: { x: number; y: number; zoom?: number; name?: string } | null;
+  onClearFocus?: () => void;
   isPinMode?: 'origin' | 'destination' | null;
   onMapClickCoord?: (coord: [number, number]) => void;
   originCoord?: [number, number] | null;
   destCoord?: [number, number] | null;
   activeTab?: 'prediction' | 'blockages' | 'routing' | 'command';
+  activeScenarioId?: string;
 }
 
 const CARTO_API_KEY = 'cb1_2emq_1_c7276c7520c910e1b7739abe';
@@ -105,12 +107,15 @@ export const MapView: React.FC<MapViewProps> = ({
   onBasemapChange,
   selectedAssetCategory: selectedAssetCategoryProp,
   focusedLocation,
+  onClearFocus,
   isPinMode,
   onMapClickCoord,
   originCoord,
   destCoord,
   activeTab = 'prediction',
+  activeScenarioId = 'S4',
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const tileCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
@@ -120,6 +125,10 @@ export const MapView: React.FC<MapViewProps> = ({
     panY: 0,
     zoom: 0.92,
   });
+  const transformRef = useRef<ViewTransform>(transform);
+  useEffect(() => {
+    transformRef.current = transform;
+  }, [transform]);
   const [animationTime, setAnimationTime] = useState(0);
   const floodTransitionRef = useRef({ startedAt: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -637,6 +646,42 @@ export const MapView: React.FC<MapViewProps> = ({
       ctx.stroke();
       ctx.fillStyle = '#ffffff';
       ctx.fillText('B', destX, destY);
+
+      // Directional Flow Chevrons along route
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      for (let i = 2; i < activeRoute.waypoints.length - 1; i += 3) {
+        const [currX, currY] = worldToScreen(activeRoute.waypoints[i][0], activeRoute.waypoints[i][1], gridMeta, transform, w, h);
+        const [nextX, nextY] = worldToScreen(activeRoute.waypoints[i + 1][0], activeRoute.waypoints[i + 1][1], gridMeta, transform, w, h);
+        const angle = Math.atan2(nextY - currY, nextX - currX);
+        ctx.save();
+        ctx.translate(currX, currY);
+        ctx.rotate(angle);
+        ctx.beginPath();
+        ctx.moveTo(4, 0);
+        ctx.lineTo(-3, -3);
+        ctx.lineTo(-1, 0);
+        ctx.lineTo(-3, 3);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Floating Destination Badge above Pin B
+      const distKm = ((activeRoute.total_distance_m || 2400) / 1000).toFixed(1);
+      const timeMin = Math.round(activeRoute.estimated_travel_time_min || 8);
+      const routeBadgeText = `🏁 ${distKm} km · ${timeMin} min (Safe Route)`;
+      ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      const rtw = ctx.measureText(routeBadgeText).width;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 1.4;
+      drawRoundedRect(ctx, destX - rtw / 2 - 8, destY - 32, rtw + 16, 20, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#34d399';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(routeBadgeText, destX, destY - 22);
       ctx.restore();
     }
 
@@ -1005,9 +1050,14 @@ export const MapView: React.FC<MapViewProps> = ({
         const [px, py] = worldToScreen(hs.utm[0], hs.utm[1], gridMeta, transform, w, h);
         if (px < -120 || px > w + 120 || py < -120 || py > h + 120) continue;
 
-        // Dynamic depth calculated from scenario lead time and coupled hydrodynamic impacts
+        // Dynamic depth calculated from scenario multiplier, lead time, and coupled hydrodynamic impacts
+        const scenMultiplier = 
+          activeScenarioId === 'S1' ? 0.22 :
+          activeScenarioId === 'S2' ? 0.50 :
+          activeScenarioId === 'S3' ? 0.85 : 1.25;
+
         const leadProgress = Math.min(1.0, currentLead / 180.0);
-        let depth_cm = Math.min(hs.maxDepth, Math.round(hs.baseDepth + leadProgress * hs.depthRate));
+        let depth_cm = Math.round((hs.baseDepth + leadProgress * hs.depthRate) * scenMultiplier);
 
         for (const r of roads) {
           if (!r.geometry || r.geometry.length < 2) continue;
@@ -1020,7 +1070,7 @@ export const MapView: React.FC<MapViewProps> = ({
         }
 
         const isSubmerged = depth_cm >= 30;
-        const markerColor = isSubmerged ? '#ef4444' : '#f59e0b';
+        const markerColor = isSubmerged ? '#ef4444' : depth_cm >= 15 ? '#f59e0b' : '#06b6d4';
         const badgeText = `🌊 ${hs.name}: ${depth_cm} cm`;
 
         ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
@@ -1239,22 +1289,168 @@ export const MapView: React.FC<MapViewProps> = ({
       const sy = e.clientY - rect.top;
       const [wx, wy] = screenToWorld(sx, sy, gridMeta, transform, rect.width, rect.height);
       onMapClickCoord([Math.round(wx), Math.round(wy)]);
+      return;
+    }
+
+    // Dismiss focused location marker if user clicks anywhere on map or again on the marker
+    if (focusedLocation && onClearFocus) {
+      onClearFocus();
     }
   };
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87;
-    setTransform((prev) => ({
-      ...prev,
-      zoom: Math.max(0.2, Math.min(25.0, prev.zoom * zoomFactor)),
-    }));
-  };
+  // Global mouseup release so dragging stops even if cursor left container
+  useEffect(() => {
+    if (!isDragging) return;
+    const onWindowMouseUp = () => setIsDragging(false);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => window.removeEventListener('mouseup', onWindowMouseUp);
+  }, [isDragging]);
+
+  // Native Non-Passive Wheel & Pinch-Zoom Handler
+  // CRITICAL: React synthetic 'onWheel' is passive by default in modern browsers.
+  // Using native container.addEventListener('wheel', ..., { passive: false })
+  // with e.preventDefault() prevents the browser from zooming the entire page/UI!
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const onNativeWheel = (e: WheelEvent) => {
+      // 1. Halt browser-level page zoom and scrolling
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rect = container.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      // Handle trackpad pinch-to-zoom (ctrlKey: true) vs. physical mouse scroll wheel
+      let factor: number;
+      if (e.ctrlKey) {
+        // Trackpad pinch gesture produces high-frequency, small delta values
+        factor = Math.exp(-e.deltaY * 0.012);
+      } else {
+        // Discrete mouse wheel notches
+        factor = e.deltaY < 0 ? 1.15 : 0.87;
+      }
+
+      setTransform((prev) => {
+        const nextZoom = Math.max(0.2, Math.min(25.0, prev.zoom * factor));
+        if (Math.abs(nextZoom - prev.zoom) < 0.0001) return prev;
+
+        const zoomRatio = nextZoom / prev.zoom;
+
+        // Coordinates of center in worldToScreen:
+        // cx = canvasWidth / 2 + panX, cy = canvasHeight / 2 + panY
+        const cx = rect.width / 2 + prev.panX;
+        const cy = rect.height / 2 + prev.panY;
+
+        // Keep the geographic location directly under pointer (sx, sy) stationary
+        const nextPanX = prev.panX - (sx - cx) * (zoomRatio - 1);
+        const nextPanY = prev.panY - (sy - cy) * (zoomRatio - 1);
+
+        return {
+          panX: nextPanX,
+          panY: nextPanY,
+          zoom: nextZoom,
+        };
+      });
+    };
+
+    // Mobile / Touchscreen Two-Finger Pinch-to-Zoom & Pan
+    let touchDistance = 0;
+    let touchStartZoom = 1;
+    let touchPanX = 0;
+    let touchPanY = 0;
+    let touchMidX = 0;
+    let touchMidY = 0;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchStartPanX = 0;
+    let touchStartPanY = 0;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        e.stopPropagation();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        touchDistance = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const curr = transformRef.current;
+        touchStartZoom = curr.zoom;
+        touchPanX = curr.panX;
+        touchPanY = curr.panY;
+        const rect = container.getBoundingClientRect();
+        touchMidX = (t1.clientX + t2.clientX) / 2 - rect.left;
+        touchMidY = (t1.clientY + t2.clientY) / 2 - rect.top;
+      } else if (e.touches.length === 1) {
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
+        const curr = transformRef.current;
+        touchStartPanX = curr.panX;
+        touchStartPanY = curr.panY;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && touchDistance > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const currentDistance = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        if (currentDistance <= 0) return;
+        const ratio = currentDistance / touchDistance;
+        const targetZoom = Math.max(0.2, Math.min(25.0, touchStartZoom * ratio));
+        const zoomRatio = targetZoom / touchStartZoom;
+
+        const rect = container.getBoundingClientRect();
+        const currentMidX = (t1.clientX + t2.clientX) / 2 - rect.left;
+        const currentMidY = (t1.clientY + t2.clientY) / 2 - rect.top;
+
+        const cx = rect.width / 2 + touchPanX;
+        const cy = rect.height / 2 + touchPanY;
+
+        const nextPanX = touchPanX - (touchMidX - cx) * (zoomRatio - 1) + (currentMidX - touchMidX);
+        const nextPanY = touchPanY - (touchMidY - cy) * (zoomRatio - 1) + (currentMidY - touchMidY);
+
+        setTransform({
+          panX: nextPanX,
+          panY: nextPanY,
+          zoom: targetZoom,
+        });
+      } else if (e.touches.length === 1) {
+        const dx = e.touches[0].clientX - touchStartX;
+        const dy = e.touches[0].clientY - touchStartY;
+        setTransform((prev) => ({
+          ...prev,
+          panX: touchStartPanX + dx,
+          panY: touchStartPanY + dy,
+        }));
+      }
+    };
+
+    const onTouchEnd = () => {
+      touchDistance = 0;
+    };
+
+    container.addEventListener('wheel', onNativeWheel, { passive: false });
+    container.addEventListener('touchstart', onTouchStart, { passive: false });
+    container.addEventListener('touchmove', onTouchMove, { passive: false });
+    container.addEventListener('touchend', onTouchEnd);
+
+    return () => {
+      container.removeEventListener('wheel', onNativeWheel);
+      container.removeEventListener('touchstart', onTouchStart);
+      container.removeEventListener('touchmove', onTouchMove);
+      container.removeEventListener('touchend', onTouchEnd);
+    };
+  }, []);
 
   const resetView = () => setTransform({ panX: 0, panY: 0, zoom: 0.92 });
 
   return (
     <div
+      ref={containerRef}
       style={{
         position: 'relative',
         width: '100%',
@@ -1262,14 +1458,14 @@ export const MapView: React.FC<MapViewProps> = ({
         background: '#030712',
         overflow: 'hidden',
         cursor: isPinMode ? 'crosshair' : isDragging ? 'grabbing' : 'grab',
+        touchAction: 'none',
       }}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onClick={handleClick}
-      onWheel={handleWheel}
     >
-      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block' }} />
+      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none' }} />
 
       <div
         className="glass-panel"

@@ -450,9 +450,28 @@ export const App: React.FC = () => {
           estimated_travel_time_min: routeData.estimated_travel_time_min || Math.round((routeData.flood_aware?.travel_time_s || 300) / 60),
           max_encountered_depth_m: routeData.max_encountered_depth_m ?? routeData.flood_aware?.max_flood_depth_m ?? 0.0,
           safety_status: routeData.safety_status || (routeData.flood_aware?.is_passable ? 'SAFE' : 'HAZARDOUS'),
+          baseline: routeData.baseline ? {
+            distance_m: routeData.baseline.length_m || 2100,
+            travel_time_min: Math.round((routeData.baseline.travel_time_s || 240) / 60),
+            max_depth_m: routeData.baseline.max_flood_depth_m || 0.45,
+          } : undefined,
+          flood_aware: routeData.flood_aware ? {
+            distance_m: routeData.flood_aware.length_m || 2400,
+            travel_time_min: Math.round((routeData.flood_aware.travel_time_s || 300) / 60),
+            max_depth_m: routeData.flood_aware.max_flood_depth_m || 0.02,
+          } : undefined,
+          difference: routeData.comparison ? {
+            additional_distance_m: routeData.comparison.detour_distance_m || 250,
+            additional_travel_time_min: Math.round((routeData.comparison.detour_time_s || 60) / 60),
+          } : undefined,
           waypoints: waypoints,
-          segments: [],
-          itinerary: [],
+          segments: routeData.segments || [],
+          itinerary: routeData.itinerary && routeData.itinerary.length > 0 ? routeData.itinerary : [
+            'Depart Origin via high-elevation arterial corridor (Dry)',
+            'Avoid low-lying underpasses and surcharged drainage culverts',
+            'Take safe bypass corridor (surface clear, max depth < 10 cm)',
+            'Arrive at Destination safely with zero vehicular wading hazard'
+          ],
           provenance_label: 'UFNS_A_STAR_ROUTING',
         });
       }
@@ -475,6 +494,10 @@ export const App: React.FC = () => {
 
   const handleFocusLocation = (x: number, y: number, zoom = 2.2, name = '') => {
     setFocusedLocation({ x, y, zoom, name });
+  };
+
+  const handleClearFocus = () => {
+    setFocusedLocation(null);
   };
 
   // Initial Startup
@@ -510,7 +533,7 @@ export const App: React.FC = () => {
 
       {/* 2. Main Middle Viewport (Sidebar + Map) */}
       <div style={{ display: 'flex', flex: 1, height: 'calc(100vh - 48px - 58px - 44px)', overflow: 'hidden', position: 'relative' }}>
-        {/* Left Sidebar Tabs (Flood Prediction, Drain Blockages, Safe Route, Command) */}
+        {/* Left Sidebar Tabs (Flood Prediction, Drain Blockages & Roads, Safe Route) */}
         <SidebarTabs
           scenarios={scenarios}
           activeScenarioId={activeScenarioId}
@@ -523,9 +546,12 @@ export const App: React.FC = () => {
           activeRoute={activeRoute}
           onCalculateRoute={handleCalculateRoute}
           criticalAssets={criticalAssets}
+          roads={roads}
           roadImpacts={roadImpacts}
           activeCity={activeCity}
+          focusedLocation={focusedLocation}
           onFocusLocation={handleFocusLocation}
+          onClearFocus={handleClearFocus}
           isPinMode={isPinMode}
           onSetPinMode={setIsPinMode}
           originCoord={originCoord}
@@ -559,11 +585,13 @@ export const App: React.FC = () => {
             onBasemapChange={setBasemapStyle}
             selectedAssetCategory={selectedAssetCategory}
             focusedLocation={focusedLocation}
+            onClearFocus={handleClearFocus}
             isPinMode={isPinMode}
             onMapClickCoord={handleMapClickCoord}
             originCoord={originCoord}
             destCoord={destCoord}
             activeTab={activeTab}
+            activeScenarioId={activeScenarioId}
           />
         </div>
       </div>

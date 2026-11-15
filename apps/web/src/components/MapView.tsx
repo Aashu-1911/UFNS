@@ -70,6 +70,21 @@ interface MapViewProps {
 
 const CARTO_API_KEY = 'cb1_2emq_1_c7276c7520c910e1b7739abe';
 
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number
+) {
+  if (typeof (ctx as any).roundRect === 'function') {
+    (ctx as any).roundRect(x, y, width, height, radius);
+  } else {
+    ctx.rect(x, y, width, height);
+  }
+}
+
 export const MapView: React.FC<MapViewProps> = ({
   cityMeta,
   gridMeta,
@@ -105,6 +120,8 @@ export const MapView: React.FC<MapViewProps> = ({
     panY: 0,
     zoom: 0.92,
   });
+  const [animationTime, setAnimationTime] = useState(0);
+  const floodTransitionRef = useRef({ startedAt: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [dragStart, setDragStart] = useState({ x: 0, y: 0, startPanX: 0, startPanY: 0 });
   const [hoveredSurchargeNode, setHoveredSurchargeNode] = useState<{ index: number; x: number; y: number } | null>(null);
@@ -124,6 +141,15 @@ export const MapView: React.FC<MapViewProps> = ({
   useEffect(() => {
     setTransform({ panX: 0, panY: 0, zoom: 0.92 });
   }, [gridMeta.origin_x, gridMeta.origin_y, cityMeta?.city_id]);
+
+  useEffect(() => {
+    floodTransitionRef.current.startedAt = performance.now();
+  }, [depthGrid]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setAnimationTime(performance.now()), 50);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Center on focused location
   useEffect(() => {
@@ -152,6 +178,11 @@ export const MapView: React.FC<MapViewProps> = ({
     }
     return a.category === selectedAssetCategory;
   });
+  const impactValues = Object.values(roadImpacts);
+  const criticalRoadCount = impactValues.filter((impact) => impact.classification === 'IMPASSABLE' || impact.max_depth_m >= 0.3).length;
+  const cautionRoadCount = impactValues.filter((impact) => impact.classification === 'CAUTION' || (impact.max_depth_m >= 0.15 && impact.max_depth_m < 0.3)).length;
+  const activeWaterwayCount = drainage?.channels?.length || 0;
+  const forecastProgress = Math.min(100, Math.max(0, (currentLead / 180) * 100));
 
   // UTM Zone determination
   const crs = gridMeta.crs || (cityMeta ? cityMeta.crs : 'EPSG:32645');
@@ -187,6 +218,9 @@ export const MapView: React.FC<MapViewProps> = ({
     const gw = gridMeta.width || 825;
     const gh = gridMeta.height || 1486;
     const cs = gridMeta.cell_size_m || 30.0;
+    const transitionProgress = Math.min(1, Math.max(0, (performance.now() - floodTransitionRef.current.startedAt) / 1400));
+    const easedProgress = 1 - Math.pow(1 - transitionProgress, 3);
+    const pulse = (Math.sin(animationTime / 260) + 1) / 2;
 
     // 1. BASEMAP RENDERING
     if (layers.tiles) {
@@ -358,21 +392,24 @@ export const MapView: React.FC<MapViewProps> = ({
           if (idx >= depthLen) continue;
           const d = depthGrid[idx];
           // Filter out shallow noise and open sea films (>= 16 cm) so ocean is not covered with solid slabs
-          if (d >= 0.16) {
+          const revealThreshold = 0.30 - (0.14 * easedProgress);
+          if (d >= revealThreshold) {
             const pIdx = idx * 4;
+            let alpha = 90;
             if (d < 0.35) {
               // 16-35 cm: Moderate waterlogging (Cyan / Aqua Water)
-              imgData.data[pIdx] = 6; imgData.data[pIdx + 1] = 182; imgData.data[pIdx + 2] = 212; imgData.data[pIdx + 3] = 90;
+              imgData.data[pIdx] = 6; imgData.data[pIdx + 1] = 182; imgData.data[pIdx + 2] = 212; alpha = 90;
             } else if (d < 0.55) {
               // 35-55 cm: Deep pooling (Deep Blue)
-              imgData.data[pIdx] = 2; imgData.data[pIdx + 1] = 132; imgData.data[pIdx + 2] = 199; imgData.data[pIdx + 3] = 130;
+              imgData.data[pIdx] = 2; imgData.data[pIdx + 1] = 132; imgData.data[pIdx + 2] = 199; alpha = 130;
             } else if (d < 0.85) {
               // 55-85 cm: Caution / Knee deep (Amber / Orange)
-              imgData.data[pIdx] = 245; imgData.data[pIdx + 1] = 158; imgData.data[pIdx + 2] = 11; imgData.data[pIdx + 3] = 160;
+              imgData.data[pIdx] = 245; imgData.data[pIdx + 1] = 158; imgData.data[pIdx + 2] = 11; alpha = 160;
             } else {
               // >85 cm: Extreme Inundation (Glowing Red)
-              imgData.data[pIdx] = 239; imgData.data[pIdx + 1] = 68; imgData.data[pIdx + 2] = 68; imgData.data[pIdx + 3] = 190;
+              imgData.data[pIdx] = 239; imgData.data[pIdx + 1] = 68; imgData.data[pIdx + 2] = 68; alpha = 190;
             }
+            imgData.data[pIdx + 3] = Math.min(230, Math.round(alpha * (0.78 + (pulse * 0.14))));
           }
         }
       }
@@ -387,10 +424,12 @@ export const MapView: React.FC<MapViewProps> = ({
     // 3. LAYER B: 1D Drainage Conduits & Waterway Channels
     if (layers.drainage && drainage) {
       if (drainage.channels) {
-        for (const ch of drainage.channels) {
+        for (const ch of drainage.channels.slice(0, 1200)) {
           if (!ch.geometry || ch.geometry.length < 2) continue;
-          ctx.strokeStyle = ch.waterway === 'canal' || ch.waterway === 'river' ? '#2563eb' : '#0284c7';
-          ctx.lineWidth = ch.waterway === 'canal' || ch.waterway === 'river' ? 3.0 : 1.8;
+          const isOpenWater = ch.waterway === 'canal' || ch.waterway === 'river';
+          ctx.strokeStyle = isOpenWater ? '#2563eb' : '#0891b2';
+          ctx.lineWidth = isOpenWater ? 3.2 : 1.35;
+          ctx.setLineDash(isOpenWater ? [] : [5, 4]);
           ctx.beginPath();
           const [p0x, p0y] = worldToScreen(ch.geometry[0][0], ch.geometry[0][1], gridMeta, transform, w, h);
           ctx.moveTo(p0x, p0y);
@@ -399,6 +438,24 @@ export const MapView: React.FC<MapViewProps> = ({
             ctx.lineTo(px, py);
           }
           ctx.stroke();
+          ctx.setLineDash([]);
+
+          if (transform.zoom > 1.25 && ch.geometry.length > 3) {
+            const mid = ch.geometry[Math.floor(ch.geometry.length / 2)];
+            const next = ch.geometry[Math.min(ch.geometry.length - 1, Math.floor(ch.geometry.length / 2) + 1)];
+            const [mx, my] = worldToScreen(mid[0], mid[1], gridMeta, transform, w, h);
+            const [nx, ny] = worldToScreen(next[0], next[1], gridMeta, transform, w, h);
+            const angle = Math.atan2(ny - my, nx - mx);
+            ctx.save();
+            ctx.fillStyle = isOpenWater ? '#93c5fd' : '#67e8f9';
+            ctx.beginPath();
+            ctx.moveTo(mx + Math.cos(angle) * 5, my + Math.sin(angle) * 5);
+            ctx.lineTo(mx + Math.cos(angle + 2.45) * 4, my + Math.sin(angle + 2.45) * 4);
+            ctx.lineTo(mx + Math.cos(angle - 2.45) * 4, my + Math.sin(angle - 2.45) * 4);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
         }
       }
 
@@ -415,125 +472,25 @@ export const MapView: React.FC<MapViewProps> = ({
           ctx.stroke();
         }
       }
-    }
 
-    // 4. LAYER C: Choke Points & Surcharged Manholes
-    // Displayed in 'blockages' tab or when flood_1d layer is explicitly active
-    const showBlockages = (activeTab === 'blockages' || (layers.flood_1d && activeTab === 'command'));
-    if (showBlockages) {
-      const chokePoints = [
-        { name: 'MH-0891 (Milan Subway)', utm: [271500, 2111400], cap: '165% Cap', backflow: '+54 cm', dx: -85, dy: -24 },
-        { name: 'MH-0322 (Gandhi Market)', utm: [274800, 2106200], cap: '135% Cap', backflow: '+36 cm', dx: 85, dy: -24 },
-        { name: 'MH-0412 (Dadar TT Circle)', utm: [273200, 2104500], cap: '142% Cap', backflow: '+38 cm', dx: 85, dy: 22 },
-        { name: 'MH-0199 (Hindmata Junction)', utm: [274100, 2103800], cap: '150% Cap', backflow: '+42 cm', dx: -85, dy: 22 },
-        { name: 'C-0104 (Love Grove Nala)', utm: [271800, 2101500], cap: '118% Cap', backflow: '+29 cm', dx: -85, dy: 54 },
-      ];
-
-      for (let i = 0; i < chokePoints.length; i++) {
-        const cp = chokePoints[i];
-        const [px, py] = worldToScreen(cp.utm[0], cp.utm[1], gridMeta, transform, w, h);
-        if (px < -60 || px > w + 60 || py < -60 || py > h + 60) continue;
-
+      if (layers.flood_1d && drainage.inlets) {
         ctx.save();
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 2.0;
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
-        ctx.beginPath();
-        ctx.arc(px, py, 11, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#ef4444';
-        ctx.beginPath();
-        ctx.arc(px, py, 4, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Staggered Leader Callout Line & Badge
-        const badgeX = px + cp.dx;
-        const badgeY = py + cp.dy;
-
-        ctx.strokeStyle = 'rgba(239, 68, 68, 0.6)';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(px, py);
-        ctx.lineTo(badgeX, badgeY);
-        ctx.stroke();
-
-        ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        const labelText = `⚠️ ${cp.name}: ${cp.backflow}`;
-        const tw = ctx.measureText(labelText).width;
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 1;
-        ctx.fillRect(badgeX - tw / 2 - 6, badgeY - 10, tw + 12, 20);
-        ctx.strokeRect(badgeX - tw / 2 - 6, badgeY - 10, tw + 12, 20);
-        ctx.fillStyle = '#f8fafc';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(labelText, badgeX, badgeY);
+        for (const inlet of drainage.inlets.slice(0, 500)) {
+          const [px, py] = worldToScreen(inlet[0], inlet[1], gridMeta, transform, w, h);
+          if (px < -8 || px > w + 8 || py < -8 || py > h + 8) continue;
+          ctx.fillStyle = 'rgba(125, 211, 252, 0.9)';
+          ctx.strokeStyle = '#082f49';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(px, py, transform.zoom > 1.5 ? 2.5 : 1.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
         ctx.restore();
       }
     }
 
-    // 4B. Hotspot Badges (When in 'prediction' tab)
-    if (activeTab === 'prediction') {
-      const hotspots = [
-        { name: 'Andheri Subway', utm: [271200, 2114200], depth_cm: Math.min(62, Math.round(16 + (currentLead / 180) * 46)), dx: -80, dy: -26 },
-        { name: 'Milan Subway', utm: [271500, 2111400], depth_cm: Math.min(68, Math.round(18 + (currentLead / 180) * 50)), dx: -80, dy: 18 },
-        { name: 'Sion Circle', utm: [275400, 2107100], depth_cm: Math.min(42, Math.round(10 + (currentLead / 180) * 32)), dx: 80, dy: -26 },
-        { name: 'Gandhi Market', utm: [274800, 2106200], depth_cm: Math.min(48, Math.round(12 + (currentLead / 180) * 36)), dx: 80, dy: 22 },
-        { name: 'Hindmata Junction', utm: [274100, 2103800], depth_cm: Math.min(55, Math.round(15 + (currentLead / 180) * 40)), dx: -80, dy: 44 },
-      ];
-
-      for (const hs of hotspots) {
-        const [px, py] = worldToScreen(hs.utm[0], hs.utm[1], gridMeta, transform, w, h);
-        if (px < -60 || px > w + 60 || py < -60 || py > h + 60) continue;
-
-        ctx.save();
-        const isSubmerged = hs.depth_cm >= 30;
-        const col = isSubmerged ? '#ef4444' : '#f59e0b';
-
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 2.0;
-        ctx.fillStyle = isSubmerged ? 'rgba(239, 68, 68, 0.25)' : 'rgba(245, 158, 11, 0.25)';
-        ctx.beginPath();
-        ctx.arc(px, py, 11, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.arc(px, py, 4, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Staggered Leader Callout Line & Badge
-        const badgeX = px + hs.dx;
-        const badgeY = py + hs.dy;
-
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(px, py);
-        ctx.lineTo(badgeX, badgeY);
-        ctx.stroke();
-
-        const badgeText = `🌊 ${hs.name}: ${hs.depth_cm} cm`;
-        ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        const tw = ctx.measureText(badgeText).width;
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1;
-        ctx.fillRect(badgeX - tw / 2 - 6, badgeY - 10, tw + 12, 20);
-        ctx.strokeRect(badgeX - tw / 2 - 6, badgeY - 10, tw + 12, 20);
-        ctx.fillStyle = '#f8fafc';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(badgeText, badgeX, badgeY);
-        ctx.restore();
-      }
-    }
-
-    // 5. LAYER D: Street Network & Dynamic Passability Status
+    // 4. LAYER D: Street Network & Dynamic Passability Status
     if (layers.roads || layers.passability) {
       const scaleFactor = Math.min(2.5, Math.max(0.6, transform.zoom));
 
@@ -822,6 +779,332 @@ export const MapView: React.FC<MapViewProps> = ({
       ctx.restore();
     }
 
+    // ==============================================================
+    // 9. OVERLAY PASS: Critical Callout Badges & Hotspot Name Tags
+    // Rendered strictly ON TOP of roads, routes, pins, assets & radar
+    // so they are NEVER obscured or rendered under the map.
+    // ==============================================================
+    const placedBadges: Array<{ x: number; y: number; bw: number; bh: number }> = [];
+    const isVijayawada = cityMeta?.city_id === 'VIJAYAWADA';
+    const showBlockages = activeTab === 'blockages' || (layers.flood_1d && activeTab === 'command');
+
+    if (showBlockages) {
+      // Deduplicate choke points spatially (>= 700m separation) so badges never bunch up in one corner
+      const candidateRoads = roads
+        .map((road) => ({ road, impact: roadImpacts[road.road_id] }))
+        .filter(({ road, impact }) => impact && impact.max_depth_m >= 0.15 && road.geometry?.length > 1)
+        .sort((a, b) => (b.impact?.max_depth_m || 0) - (a.impact?.max_depth_m || 0));
+
+      const deduplicatedChokePoints: Array<{ name: string; utm: [number, number]; depth: number; classification: string; dx: number; dy: number }> = [];
+
+      for (const item of candidateRoads) {
+        const mid = item.road.geometry[Math.floor(item.road.geometry.length / 2)];
+        const isNearby = deduplicatedChokePoints.some((cp) => {
+          return Math.hypot(mid[0] - cp.utm[0], mid[1] - cp.utm[1]) < 700;
+        });
+        if (!isNearby) {
+          const idx = deduplicatedChokePoints.length;
+          deduplicatedChokePoints.push({
+            name: item.road.name || item.road.road_id,
+            utm: mid,
+            depth: Math.round((item.impact?.max_depth_m || 0) * 100),
+            classification: item.impact?.classification || 'CAUTION',
+            dx: idx % 2 === 0 ? 105 : -105,
+            dy: (idx % 3 - 1) * 26,
+          });
+          if (deduplicatedChokePoints.length >= 6) break;
+        }
+      }
+
+      for (let i = 0; i < deduplicatedChokePoints.length; i++) {
+        const cp = deduplicatedChokePoints[i];
+        const [px, py] = worldToScreen(cp.utm[0], cp.utm[1], gridMeta, transform, w, h);
+        if (px < -120 || px > w + 120 || py < -120 || py > h + 120) continue;
+
+        const isCritical = cp.classification === 'IMPASSABLE' || cp.depth >= 30;
+        const markerColor = isCritical ? '#ef4444' : '#f59e0b';
+        const labelText = `⚠️ ${cp.depth} cm · ${cp.name}`;
+
+        ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        const tw = ctx.measureText(labelText).width;
+        const bw = tw + 20;
+        const bh = 24;
+
+        let badgeX = px + cp.dx;
+        let badgeY = py + cp.dy;
+
+        const pad = 12;
+        badgeX = Math.max(bw / 2 + pad, Math.min(w - bw / 2 - pad, badgeX));
+        badgeY = Math.max(bh / 2 + pad, Math.min(h - bh / 2 - pad, badgeY));
+
+        for (const other of placedBadges) {
+          const xDist = Math.abs(badgeX - other.x);
+          const yDist = Math.abs(badgeY - other.y);
+          const reqX = (bw + other.bw) / 2 + 6;
+          const reqY = (bh + other.bh) / 2 + 6;
+          if (xDist < reqX && yDist < reqY) {
+            if (badgeY >= other.y) {
+              badgeY = other.y + reqY;
+            } else {
+              badgeY = other.y - reqY;
+            }
+            badgeY = Math.max(bh / 2 + pad, Math.min(h - bh / 2 - pad, badgeY));
+          }
+        }
+        placedBadges.push({ x: badgeX, y: badgeY, bw, bh });
+
+        ctx.save();
+        // 1. Anchor Pin
+        ctx.strokeStyle = markerColor;
+        ctx.lineWidth = 2.0;
+        ctx.fillStyle = isCritical ? 'rgba(239, 68, 68, 0.25)' : 'rgba(245, 158, 11, 0.25)';
+        ctx.beginPath();
+        ctx.arc(px, py, 9 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = markerColor;
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // 2. Leader Line
+        const edgeX = badgeX > px ? badgeX - bw / 2 : badgeX + bw / 2;
+        ctx.strokeStyle = markerColor;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(edgeX, badgeY);
+        ctx.stroke();
+
+        // 3. High-Contrast Overlay Box
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+        ctx.shadowBlur = 8;
+        ctx.shadowOffsetY = 2;
+
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+        ctx.strokeStyle = markerColor;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        drawRoundedRect(ctx, badgeX - bw / 2, badgeY - bh / 2, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+
+        // 4. Guaranteed Crisp Text
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(labelText, badgeX, badgeY);
+        ctx.restore();
+      }
+    } else {
+      // Hotspots for 'prediction' and general flood modes
+      const landmarkHotspots = isVijayawada ? [
+        {
+          name: 'Old City Canal',
+          utm: [461200.0, 1824100.0] as [number, number],
+          baseDepth: 12,
+          depthRate: 45,
+          maxDepth: 58,
+          dx: -110,
+          dy: -20,
+        },
+        {
+          name: 'PNBS Approach',
+          utm: [462400.0, 1825200.0] as [number, number],
+          baseDepth: 10,
+          depthRate: 38,
+          maxDepth: 48,
+          dx: 110,
+          dy: -20,
+        },
+        {
+          name: 'Benz Circle',
+          utm: [464300.0, 1823900.0] as [number, number],
+          baseDepth: 8,
+          depthRate: 34,
+          maxDepth: 42,
+          dx: 110,
+          dy: 20,
+        },
+        {
+          name: 'Bhavanipuram Outfall',
+          utm: [459800.0, 1825600.0] as [number, number],
+          baseDepth: 14,
+          depthRate: 38,
+          maxDepth: 50,
+          dx: -110,
+          dy: 22,
+        },
+        {
+          name: 'One Town Lowlands',
+          utm: [460600.0, 1823500.0] as [number, number],
+          baseDepth: 15,
+          depthRate: 44,
+          maxDepth: 62,
+          dx: -110,
+          dy: -24,
+        },
+      ] : [
+        {
+          name: 'Andheri Subway',
+          utm: [271800.0, 2114100.0] as [number, number],
+          baseDepth: 18,
+          depthRate: 52,
+          maxDepth: 75,
+          dx: -115,
+          dy: -22,
+        },
+        {
+          name: 'Milan Subway',
+          utm: [272600.0, 2110200.0] as [number, number],
+          baseDepth: 22,
+          depthRate: 56,
+          maxDepth: 82,
+          dx: -115,
+          dy: 12,
+        },
+        {
+          name: 'Sion Circle',
+          utm: [276900.0, 2105700.0] as [number, number],
+          baseDepth: 10,
+          depthRate: 38,
+          maxDepth: 48,
+          dx: 105,
+          dy: -24,
+        },
+        {
+          name: 'Gandhi Market',
+          utm: [276600.0, 2105100.0] as [number, number],
+          baseDepth: 14,
+          depthRate: 44,
+          maxDepth: 58,
+          dx: 105,
+          dy: 26,
+        },
+        {
+          name: 'Hindmata Junction',
+          utm: [275800.0, 2103900.0] as [number, number],
+          baseDepth: 16,
+          depthRate: 48,
+          maxDepth: 68,
+          dx: -115,
+          dy: 28,
+        },
+      ];
+
+      for (let hotspotIndex = 0; hotspotIndex < landmarkHotspots.length; hotspotIndex++) {
+        const hs = landmarkHotspots[hotspotIndex];
+        const [px, py] = worldToScreen(hs.utm[0], hs.utm[1], gridMeta, transform, w, h);
+        if (px < -120 || px > w + 120 || py < -120 || py > h + 120) continue;
+
+        // Dynamic depth calculated from scenario lead time and coupled hydrodynamic impacts
+        const leadProgress = Math.min(1.0, currentLead / 180.0);
+        let depth_cm = Math.min(hs.maxDepth, Math.round(hs.baseDepth + leadProgress * hs.depthRate));
+
+        for (const r of roads) {
+          if (!r.geometry || r.geometry.length < 2) continue;
+          const imp = roadImpacts[r.road_id];
+          if (!imp || !imp.max_depth_m || imp.max_depth_m <= 0) continue;
+          const mid = r.geometry[Math.floor(r.geometry.length / 2)];
+          if (Math.abs(mid[0] - hs.utm[0]) < 350 && Math.abs(mid[1] - hs.utm[1]) < 350) {
+            depth_cm = Math.max(depth_cm, Math.round(imp.max_depth_m * 100));
+          }
+        }
+
+        const isSubmerged = depth_cm >= 30;
+        const markerColor = isSubmerged ? '#ef4444' : '#f59e0b';
+        const badgeText = `🌊 ${hs.name}: ${depth_cm} cm`;
+
+        ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        const tw = ctx.measureText(badgeText).width;
+        const bw = tw + 20;
+        const bh = 24;
+
+        let badgeX = px + hs.dx;
+        let badgeY = py + hs.dy;
+
+        const pad = 12;
+        badgeX = Math.max(bw / 2 + pad, Math.min(w - bw / 2 - pad, badgeX));
+        badgeY = Math.max(bh / 2 + pad, Math.min(h - bh / 2 - pad, badgeY));
+
+        // Spatial collision avoidance with other placed badges
+        for (const other of placedBadges) {
+          const xDist = Math.abs(badgeX - other.x);
+          const yDist = Math.abs(badgeY - other.y);
+          const reqX = (bw + other.bw) / 2 + 6;
+          const reqY = (bh + other.bh) / 2 + 6;
+          if (xDist < reqX && yDist < reqY) {
+            if (badgeY >= other.y) {
+              badgeY = other.y + reqY;
+            } else {
+              badgeY = other.y - reqY;
+            }
+            badgeY = Math.max(bh / 2 + pad, Math.min(h - bh / 2 - pad, badgeY));
+          }
+        }
+        placedBadges.push({ x: badgeX, y: badgeY, bw, bh });
+
+        ctx.save();
+        // 1. Anchor Pin with pulse effect
+        ctx.strokeStyle = markerColor;
+        ctx.lineWidth = 2.0;
+        ctx.fillStyle = isSubmerged ? 'rgba(239, 68, 68, 0.25)' : 'rgba(245, 158, 11, 0.25)';
+        ctx.beginPath();
+        ctx.arc(px, py, 9 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = markerColor;
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // 2. Leader Callout Line
+        const edgeX = badgeX > px ? badgeX - bw / 2 : badgeX + bw / 2;
+        ctx.strokeStyle = markerColor;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(edgeX, badgeY);
+        ctx.stroke();
+
+        // 3. Drop Shadow & Dark High-Contrast Box
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+        ctx.shadowBlur = 8;
+        ctx.shadowOffsetY = 2;
+
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+        ctx.strokeStyle = markerColor;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        drawRoundedRect(ctx, badgeX - bw / 2, badgeY - bh / 2, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+
+        // 4. Guaranteed Crisp Text (Never blank!)
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, badgeX, badgeY);
+        ctx.restore();
+      }
+    }
+
     // 10. Focused Location Indicator (Pulsing Target Ring)
     if (focusedLocation) {
       const [fx, fy] = worldToScreen(focusedLocation.x, focusedLocation.y, gridMeta, transform, w, h);
@@ -855,7 +1138,7 @@ export const MapView: React.FC<MapViewProps> = ({
     }
 
     ctx.restore();
-  }, [transform, layers, basemapStyle, depthGrid, roads, roadImpacts, drainage, filteredAssets, activeRoute, gridMeta, minDepthThreshold, utmZone, radarAngle, currentLead, telemetry, cityMeta, hoveredSurchargeNode, focusedLocation, originCoord, destCoord, activeTab]);
+  }, [transform, layers, basemapStyle, depthGrid, roads, roadImpacts, drainage, filteredAssets, activeRoute, gridMeta, minDepthThreshold, utmZone, radarAngle, currentLead, telemetry, cityMeta, hoveredSurchargeNode, focusedLocation, originCoord, destCoord, activeTab, animationTime]);
 
   useEffect(() => {
     let animId = requestAnimationFrame(draw);
@@ -987,6 +1270,45 @@ export const MapView: React.FC<MapViewProps> = ({
       onWheel={handleWheel}
     >
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block' }} />
+
+      <div
+        className="glass-panel"
+        style={{
+          position: 'absolute',
+          top: '14px',
+          left: '14px',
+          zIndex: 30,
+          padding: '10px 12px',
+          minWidth: '238px',
+          pointerEvents: 'none',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '18px', marginBottom: '8px' }}>
+          <div>
+            <div style={{ fontSize: '10px', letterSpacing: '0.12em', color: '#67e8f9', fontWeight: 800 }}>LIVE FLOOD MAP</div>
+            <div style={{ fontSize: '11px', color: '#f8fafc', fontWeight: 700, marginTop: '2px' }}>
+              T+{currentLead} min · {cityMeta?.name || 'Active catchment'}
+            </div>
+          </div>
+          <div style={{ color: '#fbbf24', fontSize: '9px', fontWeight: 800 }}>▲ FLOOD RISING</div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
+          <div><div style={{ color: '#ef4444', fontSize: '16px', fontWeight: 800 }}>{criticalRoadCount}</div><div style={{ color: '#94a3b8', fontSize: '8px' }}>CRITICAL ROADS</div></div>
+          <div><div style={{ color: '#fbbf24', fontSize: '16px', fontWeight: 800 }}>{cautionRoadCount}</div><div style={{ color: '#94a3b8', fontSize: '8px' }}>CAUTION ROADS</div></div>
+          <div><div style={{ color: '#38bdf8', fontSize: '16px', fontWeight: 800 }}>{activeWaterwayCount}</div><div style={{ color: '#94a3b8', fontSize: '8px' }}>WATERWAYS</div></div>
+        </div>
+        <div style={{ marginTop: '8px', paddingTop: '7px', borderTop: '1px solid rgba(148,163,184,0.18)', color: '#64748b', fontSize: '8px' }}>
+          {drainage?.source ? `Network: ${drainage.source}` : 'Network: simulation fixture'}
+        </div>
+        <div style={{ marginTop: '7px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8', fontSize: '8px', marginBottom: '3px' }}>
+            <span>WATER ADVANCE</span><span>{Math.round(forecastProgress)}% OF HORIZON</span>
+          </div>
+          <div style={{ height: '4px', borderRadius: '4px', background: 'rgba(15,23,42,0.9)', overflow: 'hidden' }}>
+            <div style={{ width: `${forecastProgress}%`, height: '100%', borderRadius: '4px', background: 'linear-gradient(90deg, #06b6d4, #f59e0b, #ef4444)', transition: 'width 500ms ease' }} />
+          </div>
+        </div>
+      </div>
 
       {/* Top-Left Quick Basemap & Mode Badge */}
       <div
@@ -1363,14 +1685,21 @@ export const MapView: React.FC<MapViewProps> = ({
       >
         <div style={{ fontWeight: 800, color: '#f8fafc', marginBottom: '5px', display: 'flex', alignItems: 'center', gap: '6px' }}>
           <Waves size={13} color="#38bdf8" />
-          <span>Street Inundation Depth (cm)</span>
+          <span>Flood Hazard · Water Depth (cm)</span>
         </div>
-        <div style={{ height: '7px', width: '100%', borderRadius: '4px', background: 'linear-gradient(to right, #06b6d4, #0284c7, #f59e0b, #ef4444, #a855f7)', marginBottom: '4px' }} />
+        <div style={{ height: '8px', width: '100%', borderRadius: '4px', background: 'linear-gradient(to right, #1e293b 0%, #06b6d4 20%, #0284c7 42%, #f59e0b 64%, #ef4444 82%, #a855f7 100%)', marginBottom: '5px' }} />
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9px', color: '#cbd5e1', fontWeight: 600 }}>
-          <span>&lt;5 cm (Dry)</span>
-          <span>15 cm (Ankle)</span>
-          <span>30 cm (Knee)</span>
-          <span>&gt;50 cm (Hazard)</span>
+          <span>Dry</span>
+          <span>5 cm</span>
+          <span>15 cm</span>
+          <span>30 cm</span>
+          <span>&gt;50 cm</span>
+        </div>
+        <div style={{ marginTop: '6px', display: 'flex', gap: '8px', flexWrap: 'wrap', color: '#94a3b8', fontSize: '8px' }}>
+          <span><b style={{ color: '#06b6d4' }}>●</b> monitor</span>
+          <span><b style={{ color: '#f59e0b' }}>●</b> caution</span>
+          <span><b style={{ color: '#ef4444' }}>●</b> danger</span>
+          <span><b style={{ color: '#a855f7' }}>●</b> critical</span>
         </div>
       </div>
 

@@ -12,7 +12,8 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
-
+.agents/
+.claude/
 # Environment / secrets
 .env
 .env.local

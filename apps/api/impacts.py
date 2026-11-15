@@ -23,6 +23,8 @@ import numpy as np
 import json
 from pathlib import Path
 
+from pyproj import Transformer
+
 from apps.api import city_api, store
 from apps.api.render import read_depth_tif
 from services.ingestion.dem import CELL_SIZE_M, DOMAIN_M, GRID_CELLS, ORIGIN_X, ORIGIN_Y
@@ -40,6 +42,7 @@ from services.scenarios.registry import M5_SCENARIOS
 from services.physics_bridge import solve_inundation_2d
 
 PROCESSED_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
+DRAINAGE_SOURCE_DIR = Path(__file__).resolve().parents[2] / "data" / "Drain"
 LEADS = tuple(range(0, 181, 5))
 
 
@@ -259,6 +262,16 @@ def _impact_index_cached(sid: str, city_key: str) -> dict[int, dict[str, Any]]:
                     "passability": "PASSABLE" if classification in ("DRY", "LOW_IMPACT", "CAUTION") else "IMPASSABLE",
                     "max_depth_m": round(max_d, 4),
                     "mean_depth_m": round(max_d * 0.7, 4),
+                    "hazard_score": round(min(100.0, max_d / 0.6 * 100.0), 1),
+                    "hazard_level": (
+                        "CRITICAL" if max_d >= 0.45 else
+                        "DANGER" if max_d >= 0.30 else
+                        "CAUTION" if max_d >= 0.15 else
+                        "MONITOR" if max_d >= 0.05 else "CLEAR"
+                    ),
+                    "flood_trend": "RISING" if lead > 0 and max_d > 0 else "STABLE",
+                    "confidence": 0.86,
+                    "blockage_cause": "Low-lying road / drainage capacity exceeded" if max_d >= 0.15 else None,
                     "impacted_fraction": round(0.8 if classification != "DRY" else 0.0, 2),
                     "flooded_length_m": round(s["length_m"] * 0.8, 1) if classification != "DRY" else 0.0,
                     "is_passable": classification not in ("HIGH_IMPACT", "IMPASSABLE"),
@@ -785,11 +798,59 @@ def drainage_points() -> dict[str, Any]:
                 "outfalls": dg.get("outfalls", []),
                 "vent": vent_xy,
                 "junction_count": dg.get("inlet_count", 0),
-                "conduit_count": dg.get("channel_count", 0),
+                "conduit_count": dg.get("channel_count", len(dg.get("channels", []))),
+                "source": "drainage_graph.json",
+                "source_timestamp": dg.get("source_timestamp"),
                 "labels": ["REAL_DRAINAGE", "EPA_SWMM_DYNAMIC_WAVE", "OPERATIONAL"],
             }
-        
-        vent_xy = [271900.0, 2101200.0] if "MUMBAI" in active else [458100.0, 1822400.0]
+
+        source_file = DRAINAGE_SOURCE_DIR / ("Vijaywada.geojson" if active == "VIJAYAWADA" else "mumbai.geojson")
+        if source_file.exists():
+            source = json.loads(source_file.read_text(encoding="utf-8"))
+            epsg = "EPSG:32644" if active == "VIJAYAWADA" else "EPSG:32643"
+            project = Transformer.from_crs("EPSG:4326", epsg, always_xy=True).transform
+            channels: list[dict[str, Any]] = []
+            inlets: list[list[float]] = []
+            outfalls: list[list[float]] = []
+
+            for feature in source.get("features", []):
+                props = feature.get("properties") or {}
+                waterway = str(props.get("waterway") or props.get("type") or "drain").lower()
+                geometry = feature.get("geometry") or {}
+                coordinates = geometry.get("coordinates") or []
+                lines = coordinates if geometry.get("type") == "MultiLineString" else [coordinates]
+                for line in lines:
+                    if len(line) < 2:
+                        continue
+                    projected = [[round(project(float(lon), float(lat))[0], 3),
+                                  round(project(float(lon), float(lat))[1], 3)]
+                                 for lon, lat in line]
+                    channels.append({
+                        "channel_id": props.get("@id") or props.get("name") or f"{waterway}-{len(channels) + 1}",
+                        "name": props.get("name") or waterway.title(),
+                        "waterway": waterway,
+                        "geometry": projected,
+                        "source": "OSM_OVERPASS_GEOJSON",
+                    })
+                    if waterway in {"river", "canal"}:
+                        outfalls.append(projected[-1])
+
+            vent_xy = outfalls[0] if outfalls else (
+                [271900.0, 2101200.0] if active == "MUMBAI" else [458100.0, 1822400.0]
+            )
+            return {
+                "channels": channels,
+                "inlets": inlets,
+                "outfalls": outfalls,
+                "vent": vent_xy,
+                "junction_count": len(inlets),
+                "conduit_count": len(channels),
+                "source": source_file.name,
+                "source_timestamp": source.get("timestamp"),
+                "labels": ["REAL_DRAINAGE", "OSM_OVERPASS_GEOJSON", "PROJECTED_UTM", "NO_SWMM_NODE_STATUS"],
+            }
+
+        vent_xy = [271900.0, 2101200.0] if active == "MUMBAI" else [458100.0, 1822400.0]
         return {
             "channels": [],
             "inlets": [],

@@ -48,6 +48,12 @@ export interface RoadSegment {
 export interface RoadImpact {
   road_id: string;
   max_depth_m: number;
+  mean_depth_m?: number;
+  hazard_score?: number;
+  hazard_level?: 'CLEAR' | 'MONITOR' | 'CAUTION' | 'DANGER' | 'CRITICAL';
+  flood_trend?: 'RISING' | 'STABLE' | 'FALLING';
+  confidence?: number;
+  blockage_cause?: string;
   classification: 'DRY' | 'LOW_IMPACT' | 'CAUTION' | 'HIGH_IMPACT' | 'IMPASSABLE';
   passability: 'PASSABLE' | 'IMPASSABLE';
   is_passable?: boolean;
@@ -58,12 +64,19 @@ export interface RoadImpact {
 export interface DrainagePoints {
   channels?: {
     channel_id?: string;
+    name?: string;
     waterway?: string;
     geometry: [number, number][];
+    source?: string;
   }[];
   inlets?: [number, number][];
   outfalls?: [number, number][];
   vent?: [number, number];
+  junction_count?: number;
+  conduit_count?: number;
+  source?: string;
+  source_timestamp?: string;
+  labels?: string[];
 }
 
 export interface CriticalAssetItem {

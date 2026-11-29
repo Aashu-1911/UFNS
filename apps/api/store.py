@@ -1,29 +1,19 @@
-"""M6 result store — reads precomputed M5 artifacts (no simulation re-run).
-
-The M6 dashboard/API is an inspection layer. It consumes the authoritative,
-precomputed scenario results (``data/demo/m5/m5_results.json`` and
-``data/demo/m5/m5_comparison.json``) and merges in the live scenario
-definitions (``services.scenarios.registry.M5_SCENARIOS``) so that every
-response carries full provenance (assumptions, limitations, fingerprints,
-model version, dataset status).
-
-The hydraulic simulation is NEVER re-run by this module (IMPLEMENTATION_SPEC
-M6 §performance): scenario registry -> precomputed ScenarioResult -> API ->
-dashboard.
-"""
+"""M6 result store — reads precomputed M5 artifacts for DEMO & validated city scenarios for MUMBAI/VIJAYAWADA."""
 
 from __future__ import annotations
 
 import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
+from services.contracts import get_active_city
 from services.scenarios import MODEL_VERSION
-from services.scenarios.profiles import D016_STATUS, D016_HUMAN_REVIEW
+from services.scenarios.city_scenarios import get_city_scenarios, resolve_scenario_id
+from services.scenarios.profiles import D016_HUMAN_REVIEW, D016_STATUS
 from services.scenarios.registry import M5_SCENARIOS
+from services.scenarios.validator import build_validated_scenario_envelope
 
-# Repository root: apps/api/store.py -> apps/api -> apps -> root
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ARTIFACT_ROOT = REPO_ROOT / "data" / "demo" / "m5"
 
@@ -44,7 +34,7 @@ def _load_json(path: Path) -> dict[str, Any]:
     try:
         with path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except json.JSONDecodeError as exc:  # pragma: no cover - defensive
+    except json.JSONDecodeError as exc:
         raise StoreError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise StoreError(f"unexpected JSON structure in {path}")
@@ -66,25 +56,77 @@ def load_comparison() -> dict[str, Any]:
 
 
 def _scenario_def(sid: str):
-    """Live scenario definition (full provenance) from the M5 registry."""
     if sid not in M5_SCENARIOS:
         return None
     return M5_SCENARIOS[sid]
 
 
 def scenario_metadata(sid: str) -> dict[str, Any]:
-    """Full scenario metadata merged from the live definition + precomputed result."""
-    s = _scenario_def(sid)
+    """Full scenario metadata merged with 8-part spec + validation status."""
+    sid_norm = resolve_scenario_id(sid)
+    active = get_active_city()
+
+    if active != "DEMO":
+        specs = get_city_scenarios(active)
+        if sid_norm not in specs:
+            return {}
+        env = build_validated_scenario_envelope(active, sid_norm)
+        spec = specs[sid_norm]
+        return {
+            **env,
+            "display_name": spec.name,
+            "description": spec.background_context,
+            "rainfall_profile": {
+                "profile_id": f"{active}_{sid_norm}_IDF",
+                "total_depth_mm": spec.total_depth_mm,
+                "temporal_resolution_minutes": spec.interval_minutes,
+                "intensities_mmh": list(spec.hyetograph_mm_per_h),
+                "review_status": "PROVISIONAL",
+                "source": spec.rainfall_source,
+            },
+            "rainfall_profile_id": f"{active}_{sid_norm}_IDF",
+            "drainage_condition": {
+                "condition_id": spec.drainage_condition,
+                "status": spec.drainage_condition,
+                "blockage_fraction": spec.blockage_fraction,
+                "tailwater_level_m": spec.tailwater_level_m,
+            },
+            "duration_minutes": spec.duration_minutes,
+            "start_time": env["simulation_start_time"],
+            "snapshot_interval_minutes": 5,
+            "extent_threshold_m": 0.05,
+            "assumptions": list(spec.constraints_and_assumptions),
+            "limitations": [env["uncertainty_information"]],
+            "provenance": spec.rainfall_source,
+            "dataset_status": "SYNTHETIC",
+            "d016_status": D016_STATUS,
+            "d016_human_review": D016_HUMAN_REVIEW,
+            "labels": ["SYNTHETIC", "SIMULATED", "PROVISIONAL", env["validation_status"]],
+        }
+
+    s = _scenario_def(sid_norm)
     if s is None:
         return {}
     results = load_results()
-    r = results.get(sid, {})
+    r = results.get(sid_norm, {})
     profile = s.rainfall_profile
     drain = s.drainage_condition
+    validated_env = build_validated_scenario_envelope("DEMO", sid_norm)
     return {
-        "scenario_id": sid,
+        "scenario_id": sid_norm,
         "display_name": s.display_name,
         "description": s.description,
+        "title": validated_env["title"],
+        "background_context": validated_env["background_context"],
+        "starting_conditions": validated_env["starting_conditions"],
+        "problem_situation": validated_env["problem_situation"],
+        "constraints_and_assumptions": validated_env["constraints_and_assumptions"],
+        "expected_outcome": validated_env["expected_outcome"],
+        "explanation": validated_env["explanation"],
+        "validation_status": validated_env["validation_status"],
+        "validation_results": validated_env["validation_results"],
+        "classification": validated_env["classification"],
+        "uncertainty_information": validated_env["uncertainty_information"],
         "rainfall_profile": profile.to_dict(),
         "rainfall_profile_id": profile.profile_id,
         "rainfall_status": s.rainfall_status,
@@ -112,20 +154,48 @@ def scenario_metadata(sid: str) -> dict[str, Any]:
 
 
 def scenario_result(sid: str) -> dict[str, Any]:
-    """The authoritative precomputed ScenarioResult for one scenario."""
+    """Authoritative ScenarioResult for one scenario (city-aware)."""
+    sid_norm = resolve_scenario_id(sid)
+    active = get_active_city()
+
+    if active != "DEMO":
+        from datetime import datetime, timedelta, timezone
+        specs = get_city_scenarios(active)
+        if sid_norm not in specs:
+            return {}
+        spec = specs[sid_norm]
+        t0 = datetime(2026, 8, 22, 12, 0, tzinfo=timezone.utc)
+        snaps = [
+            {
+                "lead_minutes": l,
+                "valid_time": (t0 + timedelta(minutes=l)).isoformat().replace("+00:00", "Z"),
+            }
+            for l in range(0, 181, 5)
+        ]
+        env = build_validated_scenario_envelope(active, sid_norm)
+        return {
+            "scenario_id": sid_norm,
+            "city": active,
+            "display_name": spec.name,
+            "snapshot_inventory": snaps,
+            "extent_threshold_m": 0.05,
+            "validation_status": env["validation_status"],
+            "validation_results": env["validation_results"],
+            "classification": env["classification"],
+            "not_for_operational_use": True,
+            "d016_status": D016_STATUS,
+            "d016_human_review": D016_HUMAN_REVIEW,
+        }
+
     results = load_results()
-    r = results.get(sid)
+    r = results.get(sid_norm)
     if r is None:
         return {}
-    # Deep copy so callers cannot mutate the cached store.
     out = dict(r)
-    # Normalise any absolute artifact URIs away; the API derives artifact paths
-    # itself (no path traversal). Keep snapshot_inventory but strip absolute paths.
     out["snapshot_inventory"] = [
         {k: v for k, v in snap.items() if k != "depth_asset_uri"}
         for snap in r.get("snapshot_inventory", [])
     ]
-    # Always attach current D-016 status (authoritative, not stale JSON text).
     out["d016_status"] = D016_STATUS
     out["d016_human_review"] = D016_HUMAN_REVIEW
     out["not_for_operational_use"] = True
@@ -133,17 +203,48 @@ def scenario_result(sid: str) -> dict[str, Any]:
 
 
 def list_scenarios() -> list[dict[str, Any]]:
-    """Scenario list with status labels (never hides scientific status)."""
+    """Scenario list with 8-part spec and explicit validation status."""
+    active = get_active_city()
+    if active != "DEMO":
+        specs = get_city_scenarios(active)
+        out: list[dict[str, Any]] = []
+        for sid in VALID_SCENARIO_IDS:
+            spec = specs[sid]
+            env = build_validated_scenario_envelope(active, sid)
+            out.append({
+                **env,
+                "display_name": spec.name,
+                "rainfall_profile_id": f"{active}_{sid}_IDF",
+                "rainfall_total_mm": spec.total_depth_mm,
+                "dataset_status": "SYNTHETIC",
+                "d016_status": D016_STATUS,
+                "labels": ["SYNTHETIC", "SIMULATED", "PROVISIONAL", env["validation_status"]],
+            })
+        return out
+
     results = load_results()
-    out: list[dict[str, Any]] = []
+    out = []
     for sid in VALID_SCENARIO_IDS:
         s = _scenario_def(sid)
         r = results.get(sid, {})
         if s is None:
             continue
+        env = build_validated_scenario_envelope("DEMO", sid)
         out.append({
             "scenario_id": sid,
             "display_name": s.display_name,
+            "title": env["title"],
+            "category": env["category"],
+            "background_context": env["background_context"],
+            "starting_conditions": env["starting_conditions"],
+            "problem_situation": env["problem_situation"],
+            "constraints_and_assumptions": env["constraints_and_assumptions"],
+            "expected_outcome": env["expected_outcome"],
+            "explanation": env["explanation"],
+            "validation_status": env["validation_status"],
+            "validation_results": env["validation_results"],
+            "classification": env["classification"],
+            "uncertainty_information": env["uncertainty_information"],
             "rainfall_profile_id": s.rainfall_profile.profile_id,
             "rainfall_total_mm": s.rainfall_profile.total_depth_mm,
             "rainfall_status": s.rainfall_status,
@@ -161,7 +262,31 @@ def list_scenarios() -> list[dict[str, Any]]:
 
 
 def s3s4_comparison() -> dict[str, Any]:
-    """S3/S4 paired blockage comparison (authoritative, precomputed)."""
+    """S3/S4 paired comparison for DEMO or city scenario comparison for active city."""
+    active = get_active_city()
+    if active != "DEMO":
+        specs = get_city_scenarios(active)
+        return {
+            "comparison": {
+                "city": active,
+                "s3_total_depth_mm": specs["S3"].total_depth_mm,
+                "s4_total_depth_mm": specs["S4"].total_depth_mm,
+                "s3_pattern": specs["S3"].spatial_pattern,
+                "s4_pattern": specs["S4"].spatial_pattern,
+                "s3_drainage": specs["S3"].drainage_condition,
+                "s4_drainage": specs["S4"].drainage_condition,
+                "note": "S3 models a synoptic basin-wide 50-yr storm; S4 models a localized moving convective cloudburst + 50% drain blockage.",
+            },
+            "comparability_controls": {
+                "shared_dem_grid": True,
+                "shared_tailwater_m": specs["S3"].tailwater_level_m == specs["S4"].tailwater_level_m,
+            },
+            "model_version": MODEL_VERSION,
+            "d016_status": D016_STATUS,
+            "d016_human_review": D016_HUMAN_REVIEW,
+            "labels": ["SYNTHETIC", "SIMULATED", "PROVISIONAL", "NEEDS REVIEW"],
+        }
+
     comp = load_comparison()
     return {
         "comparison": comp.get("s3s4_blockage_comparison", {}),
@@ -181,7 +306,6 @@ def snapshot_timeline(sid: str) -> list[dict[str, Any]]:
 
 def artifact_tif_path(sid: str, lead_minutes: int) -> Path:
     """Derive the depth GeoTIFF path for a scenario/lead (no client paths)."""
-    # Snapshot cadence is fixed at 5 min; validate against the known inventory.
     timeline = snapshot_timeline(sid)
     known_leads = {snap["lead_minutes"] for snap in timeline}
     if lead_minutes not in known_leads:

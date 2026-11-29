@@ -20,6 +20,7 @@ from typing import Any
 
 from services.ingestion.dem import GRID_CELLS as DEFAULT_GRID_CELLS
 from services.nowcast import NOWCAST_VERSION
+from services.nowcast import service as _nowcast_svc
 from services.nowcast.cache import NowcastCache
 from services.nowcast.engine import NowcastConfig, PersistenceNowcast
 from services.nowcast.nowcast_record import NowcastRecord
@@ -39,58 +40,24 @@ from services.nowcast.quality import (
 from services.nowcast.verification import no_evaluation_available
 
 # ---------------------------------------------------------------------------
-# Global state (module-level singleton)
+# Global state (shared with services.nowcast.service so API & M9 pipeline use
+# the exact same provider instances, active provider ID, and cache)
 # ---------------------------------------------------------------------------
 
-_default_providers: dict[str, RainfallProvider] = {}
-_active_provider_id: str | None = None
-_cache = NowcastCache(ttl_seconds=300)
-_nowcast_config = NowcastConfig()
-_quality_config = QualityConfig()
-_engine = PersistenceNowcast(_nowcast_config)
+_default_providers: dict[str, RainfallProvider] = _nowcast_svc._providers
+_active_provider_id: str | None = _nowcast_svc.get_active_provider_id()
+_cache = _nowcast_svc.get_nowcast_cache()
+_nowcast_config = _nowcast_svc.get_nowcast_config()
+_quality_config = _nowcast_svc.get_quality_config()
+_engine = _nowcast_svc._default_engine
 
 
 def _init_default_providers() -> None:
-    """Initialize default providers (synthetic + fixture + radar)."""
+    """Sync default providers with services.nowcast.service."""
     global _active_provider_id
-
-    grid_shape = (DEFAULT_GRID_CELLS, DEFAULT_GRID_CELLS)
-
-    # Synthetic provider
-    synthetic = SyntheticRainfallProvider(
-        provider_id="synthetic-v1",
-        base_rate_mmh=15.0,
-        pattern="convective_cell",
-        grid_shape=grid_shape,
-        seed=20260822,
-    )
-    _default_providers["synthetic-v1"] = synthetic
-
-    # Fixture provider (based on the M5 S3 Extreme profile)
-    from services.scenarios.profiles import build_profile_record
-    extreme_profile = build_profile_record("P_EXTREME")
-    fixture = FixtureRainfallProvider(
-        provider_id="fixture-extreme-v1",
-        profile_intensities_mmh=list(extreme_profile.intensities_mmh),
-        interval_minutes=extreme_profile.temporal_resolution_minutes,
-        pattern="convective_cell",
-        grid_shape=grid_shape,
-        seed=20260822,
-        scenario_label="S3_EXTREME_FIXTURE",
-    )
-    _default_providers["fixture-extreme-v1"] = fixture
-
-    # Radar provider (Doppler Weather Radar Mosaic)
-    radar = RadarRainfallProvider(
-        provider_id="rainviewer-dwr-v1",
-        source_name="Live Doppler Weather Radar Mosaic (IMD / RainViewer)",
-        grid_shape=grid_shape,
-    )
-    _default_providers["rainviewer-dwr-v1"] = radar
-    _default_providers["dwr-kolkata-v1"] = radar
-
-    # Default active provider is live Doppler radar
-    _active_provider_id = "rainviewer-dwr-v1"
+    if not _nowcast_svc._providers:
+        _nowcast_svc.init_providers()
+    _active_provider_id = _nowcast_svc.get_active_provider_id()
 
 
 # Initialize on import
@@ -103,27 +70,31 @@ _init_default_providers()
 
 def get_active_provider() -> RainfallProvider:
     """Return the currently active rainfall provider."""
-    if _active_provider_id is None or _active_provider_id not in _default_providers:
+    global _active_provider_id
+    _active_provider_id = _nowcast_svc.get_active_provider_id()
+    provider = _nowcast_svc.get_provider(_active_provider_id)
+    if provider is None:
         raise RuntimeError("No active rainfall provider configured")
-    return _default_providers[_active_provider_id]
+    return provider
 
 
 def get_provider(provider_id: str) -> RainfallProvider | None:
     """Return a specific provider by ID."""
-    return _default_providers.get(provider_id)
+    return _nowcast_svc.get_provider(provider_id)
 
 
 def list_providers() -> list[dict[str, Any]]:
     """List all registered providers with their health status."""
+    active_id = _nowcast_svc.get_active_provider_id()
     result = []
-    for pid, provider in _default_providers.items():
+    for pid, provider in _nowcast_svc._providers.items():
         h = provider.health()
         result.append({
             "provider_id": pid,
             "source_type": provider.source_type.value,
             "source_name": provider.source_name,
             "status": h.status.value,
-            "active": pid == _active_provider_id,
+            "active": pid == active_id,
             "metadata": provider.metadata(),
         })
     return result
@@ -132,8 +103,9 @@ def list_providers() -> list[dict[str, Any]]:
 def set_active_provider(provider_id: str) -> bool:
     """Set the active provider. Returns True if the provider exists."""
     global _active_provider_id
-    if provider_id not in _default_providers:
+    if provider_id not in _nowcast_svc._providers:
         return False
+    _nowcast_svc.set_active_provider_id(provider_id)
     _active_provider_id = provider_id
     _cache.clear()  # clear cache when provider changes
     return True
@@ -275,6 +247,8 @@ def get_rainfall_status() -> dict[str, Any]:
         warnings=[],
         checked_at=datetime.now(timezone.utc),
     )
+    obs_type = obs.source_type.value if obs is not None else provider.source_type.value
+    is_real_obs = (obs is not None) and (obs.source_type.value == "REAL")
     return {
         "provider_id": provider.provider_id,
         "source_type": provider.source_type.value,
@@ -287,11 +261,18 @@ def get_rainfall_status() -> dict[str, Any]:
         "max_lead_minutes": _nowcast_config.max_lead_minutes,
         "telemetry_sources": {
             "municipal_aws": {"status": "UNAVAILABLE", "label": "Municipal AWS (MCGM/VMC)", "note": "Physical telemetry not connected"},
-            "open_meteo": {"status": "CONNECTED", "label": "Open-Meteo Precipitation", "resolution": "0.1 deg"},
-            "opensensemap": {"status": "CONNECTED", "label": "OpenSenseMap IoT", "sensor_count": 14},
-            "radar_derived": {"status": "CONNECTED", "label": "Live Doppler Weather Radar Composite (RainViewer / IMD)"}
+            "open_meteo": {"status": "CACHED_SNAPSHOT", "label": "Open-Meteo Cached JSON", "resolution": "0.1 deg"},
+            "opensensemap": {"status": "UNVERIFIED", "label": "OpenSenseMap Community IoT (Not Live-Polled)"},
+            "radar_derived": {
+                "status": "INGESTED_REAL" if is_real_obs else "SYNTHETIC_PREWARM",
+                "label": provider.source_name,
+            },
         },
-        "labels": ["REAL_TIME_DWR_RADAR", "MARSHALL_PALMER_ZR", "OPERATIONAL_NOWCAST"],
+        "labels": (
+            ["REAL", "MARSHALL_PALMER_ZR", "NEEDS_REVIEW"]
+            if is_real_obs
+            else [obs_type, "DEMONSTRATION", "PERSISTENCE_BASELINE", "PROVISIONAL"]
+        ),
     }
 
 

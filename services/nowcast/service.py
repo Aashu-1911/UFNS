@@ -83,17 +83,17 @@ def init_providers() -> None:
     )
     _providers["fixture-extreme-v1"] = fixture
 
-    # 3. Live Doppler Weather Radar (DWR) Provider
+    # 3. Doppler Weather Radar (DWR) Adapter (prewarm/simulated until live radar feed is ingested)
     radar = RadarRainfallProvider(
         provider_id="rainviewer-dwr-v1",
-        source_name="Live Doppler Weather Radar Mosaic (IMD / RainViewer)",
+        source_name="Doppler Weather Radar Adapter (Simulated Prewarm Until Ingested)",
         grid_shape=grid_shape,
     )
     _providers["rainviewer-dwr-v1"] = radar
     _providers["dwr-kolkata-v1"] = radar
 
-    # Default provider
-    _active_provider_id = "rainviewer-dwr-v1"
+    # Default provider: keep SYNTHETIC until live radar feed is ingested
+    _active_provider_id = "synthetic-v1"
 
 
 # Initialize providers upon module loading
@@ -123,7 +123,7 @@ def get_active_provider_id() -> str:
     """Return identifier of the active provider."""
     global _active_provider_id
     if _active_provider_id is None or _active_provider_id not in _providers:
-        _active_provider_id = "rainviewer-dwr-v1" if "rainviewer-dwr-v1" in _providers else "synthetic-v1"
+        _active_provider_id = "synthetic-v1"
     return _active_provider_id
 
 
@@ -178,6 +178,8 @@ def fetch_latest_nowcast_records(
 ) -> tuple[RainfallProvider, RainfallObservation, QualityResult, list[NowcastRecord]]:
     """Fetch observation and compute nowcast records across configured horizons."""
     prov, obs, qual = fetch_latest_observation(provider_id)
+    if obs is None or not qual.valid:
+        return prov, obs, qual, []
 
     engine_method = method or _nowcast_config.method
     cfg = NowcastConfig(

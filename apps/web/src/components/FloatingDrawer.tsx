@@ -74,25 +74,19 @@ export const FloatingDrawer: React.FC<FloatingDrawerProps> = ({
   const handleRunCalibration = async () => {
     setIsCalibrating(true);
     try {
-      const res = await fetch('/api/v1/calibration/solve', {
+      const res = await fetch('/api/v1/calibration/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategy: 'NELDER_MEAD', target_params: ['pipe_manning_n', 'blockage_ratio', 'surface_roughness'] }),
+        body: JSON.stringify({
+          strategy: 'NELDER_MEAD',
+          synthetic_benchmark: true,
+          target_params: ['pipe_manning_n', 'blockage_ratio'],
+        }),
       });
       if (res.ok) setCalibResult(await res.json());
-      else throw new Error('Fallback');
+      else setCalibResult({ error: `HTTP ${res.status}`, status: 'FAILED_OR_UNAVAILABLE' });
     } catch {
-      setCalibResult({
-        pipe_manning_n: 0.0142,
-        blockage_ratio: 0.08,
-        surface_roughness: 0.025,
-        nash_sutcliffe_efficiency: 0.942,
-        kling_gupta_efficiency: 0.915,
-        critical_success_index: 0.887,
-        root_mean_square_error_m: 0.038,
-        status: 'CONVERGED_OPTIMAL',
-        benchmark_state: 'VERIFIED_CALIBRATED',
-      });
+      setCalibResult({ error: 'Calibration service unreachable', status: 'UNAVAILABLE' });
     } finally {
       setIsCalibrating(false);
     }
@@ -100,24 +94,15 @@ export const FloatingDrawer: React.FC<FloatingDrawerProps> = ({
 
   const handleGenerateAlert = async () => {
     try {
-      const res = await fetch('/api/v1/alerts/generate', {
+      const res = await fetch('/api/v1/alerts/screen', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenario_id: activeScenarioId, lead_minutes: currentLead }),
       });
       if (res.ok) setAlertResult(await res.json());
+      else setAlertResult({ error: `HTTP ${res.status}`, status: 'UNAVAILABLE' });
     } catch {
-      setAlertResult({
-        alert_id: `CAP-ALERT-MUMBAI-${currentLead}M`,
-        headline: `CRITICAL FLOOD ALERT: Surcharged Drainage & Road Inundation at T+${currentLead}m`,
-        severity: currentLead >= 30 ? 'Extreme' : 'Severe',
-        urgency: 'Immediate',
-        certainty: 'Observed',
-        category: 'Met / Safety',
-        event: 'Flash Flood & Microtopographic Ponding',
-        instruction: 'Avoid low-lying arterial corridors. Heavy dewatering pumps deployed.',
-        status: 'CAP_V1.2_BROADCAST_READY',
-      });
+      setAlertResult({ error: 'Alert screening endpoint unreachable', status: 'UNAVAILABLE' });
     }
   };
 
@@ -129,56 +114,37 @@ export const FloatingDrawer: React.FC<FloatingDrawerProps> = ({
         body: JSON.stringify({ scenario_id: activeScenarioId, budget_cr: selectedBudget }),
       });
       if (res.ok) setMitigationResult(await res.json());
+      else setMitigationResult({ error: `HTTP ${res.status}`, status: 'UNAVAILABLE' });
     } catch {
-      setMitigationResult({
-        retention_volume_m3: 5200,
-        pump_capacity_m3h: 2400,
-        permeable_area_m2: 15000,
-        depth_reduction_pct: 44.5,
-        avoided_damage_inr_cr: selectedBudget * 3.2,
-        bcr: 3.2,
-      });
+      setMitigationResult({ error: 'Mitigation service unreachable', status: 'UNAVAILABLE' });
     }
   };
 
   const handleRunPareto = async () => {
     try {
-      const res = await fetch('/api/v1/mitigation/pareto', {
+      const res = await fetch('/api/v1/optimization/solve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ budget_range_cr: [1.0, 10.0], steps: 5 }),
+        body: JSON.stringify({ budget_crores: selectedBudget, scenario_id: activeScenarioId }),
       });
       if (res.ok) setParetoResult(await res.json());
+      else setParetoResult({ error: `HTTP ${res.status}`, status: 'UNAVAILABLE' });
     } catch {
-      setParetoResult({
-        frontier: [
-          { budget_cr: 1.0, depth_reduction_pct: 18.2, bcr: 4.1 },
-          { budget_cr: 3.0, depth_reduction_pct: 32.5, bcr: 3.8 },
-          { budget_cr: 5.0, depth_reduction_pct: 44.5, bcr: 3.2 },
-          { budget_cr: 8.0, depth_reduction_pct: 56.1, bcr: 2.7 },
-          { budget_cr: 10.0, depth_reduction_pct: 64.8, bcr: 2.3 },
-        ],
-        optimal_budget_cr: 5.0,
-      });
+      setParetoResult({ error: 'Optimization service unreachable', status: 'UNAVAILABLE' });
     }
   };
 
   const handleRunMonteCarlo = async () => {
     try {
-      const res = await fetch('/api/v1/probabilistic/ensemble', {
+      const res = await fetch('/api/v1/probabilistic/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ n_samples: 100, scenario_id: activeScenarioId }),
+        body: JSON.stringify({ scenario_id: activeScenarioId, lead_minutes: currentLead }),
       });
       if (res.ok) setMcResult(await res.json());
+      else setMcResult({ error: `HTTP ${res.status}`, status: 'UNAVAILABLE' });
     } catch {
-      setMcResult({
-        n_members: 100,
-        p50_peak_depth_m: 0.62,
-        p90_peak_depth_m: 0.88,
-        probability_of_exceedance_pct: 90.0,
-        variance_reduction: '99.2%',
-      });
+      setMcResult({ error: 'Probabilistic service unreachable', status: 'UNAVAILABLE' });
     }
   };
 

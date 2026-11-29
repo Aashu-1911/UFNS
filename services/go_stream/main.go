@@ -33,17 +33,17 @@ type StreamHub struct {
 
 var hub = &StreamHub{
 	telemetry: LiveTelemetry{
-		ActiveCity:     "MUMBAI",
-		RadarStation:   "Mumbai Colaba (DWR-C01)",
-		RadarStatus:    "ONLINE_STREAMING",
-		RadarFrames:    24,
-		PrecipRateMMH:  12.4,
-		PrecipSource:   "IMD DWR + OpenWeather High-Rate Ingest",
-		TempC:          28.4,
-		HumidityPct:    86.0,
-		TideLevelM:     1.42,
-		NWPModel:       "NCMRWF Unified Model (NCUM-R 4km)",
-		EngineThroughput: "Sub-1ms Go Goroutine Ingestion",
+		ActiveCity:       "MUMBAI",
+		RadarStation:     "Mumbai Colaba (DWR-C01) [CACHED/SIMULATED FALLBACK]",
+		RadarStatus:      "SYNTHETIC_FALLBACK_NO_LIVE_DWR",
+		RadarFrames:      0,
+		PrecipRateMMH:    0.0,
+		PrecipSource:     "Synthetic Fallback Telemetry (Not Observed IMD DWR)",
+		TempC:            28.4,
+		HumidityPct:      86.0,
+		TideLevelM:       1.25,
+		NWPModel:         "Unavailable (Awaiting NCMRWF NCUM/GRIB2)",
+		EngineThroughput: "Go 1.22 Goroutine Stream",
 	},
 }
 
@@ -68,16 +68,12 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Background Ingestor Goroutine
+// Background Synthetic Fallback Heartbeat (never labeled as live observed DWR)
 func startIngestWorker() {
 	ticker := time.NewTicker(3 * time.Second)
 	go func() {
-		phase := 0.0
 		for range ticker.C {
-			phase += 0.1
 			hub.mu.Lock()
-			hub.telemetry.PrecipRateMMH = math.Round((15.0+10.0*math.Sin(phase))*10) / 10
-			hub.telemetry.TideLevelM = math.Round((1.40+0.35*math.Sin(phase*0.5))*100) / 100
 			hub.telemetry.Timestamp = time.Now().UTC().Format(time.RFC3339)
 			hub.mu.Unlock()
 		}

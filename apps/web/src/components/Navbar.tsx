@@ -79,10 +79,10 @@ export const Navbar: React.FC<NavbarProps> = ({
             }}
           >
             <option value="MUMBAI" style={{ background: '#000000', color: '#f8fafc' }}>
-              Mumbai Metropolitan Region (Operational Real Data)
+              Mumbai Metropolitan Region (30m DEM · Synthetic IDF)
             </option>
             <option value="VIJAYAWADA" style={{ background: '#000000', color: '#f8fafc' }}>
-              Vijayawada Urban Area (Krishna Basin Real Data)
+              Vijayawada Urban Area (30m DEM · Synthetic IDF)
             </option>
             <option value="DEMO" style={{ background: '#000000', color: '#f8fafc' }}>
               Synthetic Basin Pilot (M5-M11 Baseline Demo)
@@ -108,39 +108,42 @@ export const Navbar: React.FC<NavbarProps> = ({
               cursor: 'pointer',
               fontWeight: 700,
             }}
-            title="Click to view Real-Time Weather & Satellite Telemetry"
+            title="Click to view Cached / Weather & Satellite Telemetry"
           >
             <Thermometer size={12} color="#38bdf8" />
             <span>{temp.toFixed(1)}°C {w.condition || 'Clear'}</span>
           </button>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#050505', border: '1px solid #1f2937', borderRadius: '4px', padding: '2px 6px', fontSize: '10px', color: '#34d399' }}>
-            <Radio size={11} className="pulse" />
-            <span>Radar: ONLINE</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#050505', border: '1px solid #1f2937', borderRadius: '4px', padding: '2px 6px', fontSize: '10px', color: telemetry?.radar_status === 'ONLINE' ? '#34d399' : '#fbbf24' }}>
+            <Radio size={11} />
+            <span>Radar: {telemetry?.radar_status || 'CACHED/UNVERIFIED'}</span>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#050505', border: '1px solid #1f2937', borderRadius: '4px', padding: '2px 6px', fontSize: '10px', color: '#38bdf8' }}>
             <CloudRain size={11} />
-            <span>Rain: {telemetry?.precip_rate_mmh != null ? `${telemetry.precip_rate_mmh.toFixed(1)} mm/h` : '0.0 mm/h'}</span>
+            <span>Rain: {telemetry?.precip_rate_mmh != null ? `${telemetry.precip_rate_mmh.toFixed(1)} mm/h` : 'N/A'}</span>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#050505', border: '1px solid #1f2937', borderRadius: '4px', padding: '2px 6px', fontSize: '10px', color: '#60a5fa' }}>
             <Waves size={11} />
-            <span>Tide: {telemetry?.tide_level_m != null ? (telemetry.tide_level_m > 0 ? `+${telemetry.tide_level_m.toFixed(2)}m` : `${telemetry.tide_level_m.toFixed(2)}m`) : '+1.42m'}</span>
+            <span>
+              {activeCity === 'VIJAYAWADA' ? 'Stage: ' : 'Tide: '}
+              {telemetry?.tide_level_m != null ? `${telemetry.tide_level_m.toFixed(2)}m` : 'N/A'}
+            </span>
           </div>
         </div>
       </div>
 
-      {/* Right Certification Provenance Badges */}
+      {/* Right Provenance & Honest Validation Badges */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-        <span style={{ fontSize: '9px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px', background: '#064e3b', color: '#34d399', border: '1px solid #047857' }}>
-          {cityMeta?.provenance_status || (activeCity === 'DEMO' ? 'SYNTHETIC_BENCHMARK' : 'REAL_OBSERVED')}
+        <span style={{ fontSize: '9px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px', background: '#451a03', color: '#fbbf24', border: '1px solid #b45309' }}>
+          NEEDS REVIEW
         </span>
         <span style={{ fontSize: '9px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px', background: '#172554', color: '#60a5fa', border: '1px solid #1d4ed8' }}>
-          CALIBRATED_HYDRODYNAMICS
+          C++20 2D SWE + SWMM
         </span>
-        <span style={{ fontSize: '9px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px', background: '#3b0764', color: '#c084fc', border: '1px solid #7e22ce' }}>
-          OPTICAL_FLOW_ADVECTION
+        <span style={{ fontSize: '9px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px', background: '#1e293b', color: '#cbd5e1', border: '1px solid #475569' }}>
+          {cityMeta?.provenance_status || (activeCity === 'DEMO' ? 'SYNTHETIC_FIXTURE' : 'SYNTHETIC_DESIGN_SCENARIOS')}
         </span>
 
         <button

@@ -19,18 +19,50 @@ export interface CityMetadata {
   provenance_status: string;
 }
 
+export interface ScenarioValidationCheck {
+  name: string;
+  passed: boolean;
+  severity: string;
+  detail: string;
+}
+
+export interface ScenarioValidationResults {
+  scenario_id: string;
+  city: string;
+  classification: 'VALIDATED' | 'SYNTHETIC' | 'NEEDS REVIEW' | 'INVALID';
+  validation_status: 'VERIFIED' | 'NEEDS REVIEW' | 'INVALID';
+  is_operational: boolean;
+  checks: ScenarioValidationCheck[];
+  assumptions: string[];
+  warnings: string[];
+  errors: string[];
+  uncertainty_information: string;
+}
+
 export interface ScenarioMeta {
   scenario_id: string;
   display_name: string;
+  title?: string;
+  category?: string;
+  background_context?: string;
+  starting_conditions?: Record<string, any>;
+  problem_situation?: string;
+  constraints_and_assumptions?: string[];
+  expected_outcome?: string;
+  explanation?: string;
+  validation_status?: 'VERIFIED' | 'NEEDS REVIEW' | 'INVALID' | string;
+  classification?: 'VALIDATED' | 'SYNTHETIC' | 'NEEDS REVIEW' | 'INVALID' | string;
+  validation_results?: ScenarioValidationResults;
+  uncertainty_information?: string;
   rainfall_profile_id: string;
   rainfall_total_mm: number;
   rainfall_status: string;
   drainage_condition: string;
   drainage_fingerprint: string;
-  peak_depth_m: number;
-  max_flooded_area_m2: number;
-  mass_gate: string;
-  scenario_fingerprint: string;
+  peak_depth_m?: number;
+  max_flooded_area_m2?: number;
+  mass_gate?: string;
+  scenario_fingerprint?: string;
   dataset_status: string;
   d016_status: string;
   labels: string[];
@@ -54,8 +86,8 @@ export interface RoadImpact {
   flood_trend?: 'RISING' | 'STABLE' | 'FALLING';
   confidence?: number;
   blockage_cause?: string;
-  classification: 'DRY' | 'LOW_IMPACT' | 'CAUTION' | 'HIGH_IMPACT' | 'IMPASSABLE';
-  passability: 'PASSABLE' | 'IMPASSABLE';
+  classification: 'DRY' | 'LOW_IMPACT' | 'CAUTION' | 'HIGH_IMPACT' | 'IMPASSABLE' | 'UNKNOWN_HAZARD';
+  passability: 'PASSABLE' | 'IMPASSABLE' | 'UNSAFE_MISSING_DATA';
   is_passable?: boolean;
   impacted_fraction?: number;
   effective_speed_kmh?: number;
@@ -106,9 +138,15 @@ export interface MetricsSummary {
   dry_roads_count: number;
   passable_roads_count: number;
   impassable_roads_count: number;
+  unknown_hazard_roads_count?: number;
   surcharged_nodes_count: number;
   storage_volume_m3: number;
   outfall_q_m3s: number;
+  max_velocity_ms?: number;
+  mass_closure_error_pct?: number | null;
+  flood_trend?: string;
+  is_interpolated?: boolean;
+  validation_status?: string;
   active_model: string;
   dataset_source: string;
 }

@@ -146,43 +146,71 @@ def synthesize_alternating_block_hyetograph(
     city_id: str = "mumbai",
     return_period_years: float = 10.0,
 ) -> list[float]:
-    """Generate hyetograph (mm/h for each time interval) via Alternating Block Method."""
+    """Generate hyetograph (mm/h for each time interval) via Alternating Block Method.
+
+    Bug fix (audit): previously left block[0]=0.0 and dropped the smallest block on
+    even n_steps because left=mid and right=mid+1 were imbalanced. Now places peak
+    at mid=n_steps//2 and alternates symmetrically outward so every step is populated
+    and integral sum(r * interval_hours) closes strictly onto total_depth_mm.
+    """
+    if duration_minutes <= 0 or interval_minutes <= 0:
+        raise ValueError("duration_minutes and interval_minutes must be positive.")
+    if duration_minutes % interval_minutes != 0:
+        raise ValueError("duration_minutes must be evenly divisible by interval_minutes.")
+    if total_depth_mm < 0.0:
+        raise ValueError("total_depth_mm must be non-negative.")
+
     n_steps = duration_minutes // interval_minutes
-    durations_h = [(i + 1) * (interval_minutes / 60.0) for i in range(n_steps)]
-    
+    if total_depth_mm == 0.0:
+        return [0.0] * n_steps
+
+    interval_hours = interval_minutes / 60.0
+    durations_h = [(i + 1) * interval_hours for i in range(n_steps)]
+
     cfg = CITY_CONFIGS.get(city_id.lower(), CITY_CONFIGS["mumbai"])
-    
+
     # Compute cumulative depths using Kothyari-Garde
     intensities = [
         kothyari_garde_intensity(d, return_period_years, cfg.c_kothyari, cfg.r_24_2_mm)
         for d in durations_h
     ]
     cum_depths = [i * d for i, d in zip(intensities, durations_h)]
-    
+
     # Scale total depth to target
     scale = total_depth_mm / cum_depths[-1] if cum_depths[-1] > 0 else 1.0
     cum_depths = [cd * scale for cd in cum_depths]
-    
-    # Incremental depths
+
+    # Incremental depths sorted descending
     inc_depths = [cum_depths[0]] + [
-        cum_depths[i] - cum_depths[i - 1] for i in range(1, len(cum_depths))
+        max(0.0, cum_depths[i] - cum_depths[i - 1]) for i in range(1, len(cum_depths))
     ]
     inc_depths.sort(reverse=True)
-    
-    # Alternate around peak
+
+    # Alternate symmetrically around peak block (n_steps // 2)
     blocks = [0.0] * n_steps
     mid = n_steps // 2
-    left, right = mid, mid + 1
-    for k, depth in enumerate(inc_depths):
-        if k % 2 == 0:
-            if left >= 0:
-                blocks[left] = depth
-                left -= 1
-        else:
+    blocks[mid] = inc_depths[0]
+    left, right = mid - 1, mid + 1
+    for k in range(1, n_steps):
+        depth = inc_depths[k]
+        if k % 2 == 1:
             if right < n_steps:
                 blocks[right] = depth
                 right += 1
-                
-    # Convert interval depths (mm) to intensities (mm/h)
+            elif left >= 0:
+                blocks[left] = depth
+                left -= 1
+        else:
+            if left >= 0:
+                blocks[left] = depth
+                left -= 1
+            elif right < n_steps:
+                blocks[right] = depth
+                right += 1
+
+    # Convert interval depths (mm) to intensities (mm/h) and reconcile rounding residual at peak
     rate_factor = 60.0 / interval_minutes
-    return [round(b * rate_factor, 2) for b in blocks]
+    rates = [round(b * rate_factor, 2) for b in blocks]
+    residual_mm = total_depth_mm - sum(r * interval_hours for r in rates)
+    rates[mid] = round(max(0.0, rates[mid] + residual_mm * rate_factor), 2)
+    return rates

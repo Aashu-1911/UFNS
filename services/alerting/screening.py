@@ -137,8 +137,19 @@ class EarlyWarningScreener:
             min_r, max_r = int(np.min(rows)), int(np.max(rows))
             min_c, max_c = int(np.min(cols)), int(np.max(cols))
 
-            # Convert grid cell to accurate lat/lon near Kolkata pilot (22.5 deg N, 88.35 deg E)
-            lat_base, lon_base = 22.5000, 88.3500
+            # Convert grid cell to lat/lon for active pilot domain
+            from services.contracts import get_active_city
+            active_city = get_active_city()
+            if active_city == "MUMBAI":
+                lat_base, lon_base = 18.8800, 72.7500
+                city_label, state_label = "Mumbai", "Maharashtra"
+            elif active_city == "VIJAYAWADA":
+                lat_base, lon_base = 16.4500, 80.5500
+                city_label, state_label = "Vijayawada", "Andhra Pradesh"
+            else:
+                lat_base, lon_base = 22.5000, 88.3500
+                city_label, state_label = "Kolkata", "West Bengal"
+
             deg_per_m_lat = 1.0 / 111132.0
             deg_per_m_lon = 1.0 / (111320.0 * math.cos(math.radians(lat_base)))
 
@@ -184,10 +195,19 @@ class EarlyWarningScreener:
             "3. Emergency services should stage response units outside low-elevation drainage sinks."
         )
 
+        from services.contracts import get_active_city as _get_city
+        _c = _get_city()
+        if _c == "MUMBAI":
+            _city_title, _geocode = "Mumbai Metropolitan Sector", {"City": "Mumbai", "State": "Maharashtra"}
+        elif _c == "VIJAYAWADA":
+            _city_title, _geocode = "Vijayawada Krishna Basin Sector", {"City": "Vijayawada", "State": "Andhra Pradesh"}
+        else:
+            _city_title, _geocode = "Kolkata Urban Pilot Sector", {"Ward": "84", "District": "Kolkata", "State": "West Bengal"}
+
         area = CAPArea(
-            area_desc=f"Kolkata Urban Pilot Sector — High Inundation Zone (Scenario {scenario_id})",
+            area_desc=f"{_city_title} — High Inundation Zone (Scenario {scenario_id})",
             polygon=tuple(polygon_coords),
-            geocode={"Ward": "84", "District": "Kolkata", "State": "West Bengal"},
+            geocode=_geocode,
         )
 
         info = CAPInfo(

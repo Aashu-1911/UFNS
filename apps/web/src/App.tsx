@@ -172,26 +172,32 @@ export const App: React.FC = () => {
       });
     }
 
-    // Dynamic Road Classification Counts
+    // Dynamic Road Classification Counts (no hardcoded fallback defaults)
     const impactList = Object.values(impacts);
-    const impCount = impactList.filter((i) => i.classification === 'IMPASSABLE').length;
+    const impCount = impactList.filter((i) => i.classification === 'IMPASSABLE' || i.classification === 'HIGH_IMPACT').length;
     const cautCount = impactList.filter((i) => i.classification === 'CAUTION' || i.classification === 'LOW_IMPACT').length;
-    const dryCount = Math.max(0, (roads.length || 2000) - impCount - cautCount);
+    const dryCount = impactList.filter((i) => i.classification === 'DRY').length;
 
-    const m = data.metrics || data.road_metrics || {};
+    const m = data.metrics || {};
     const parsedMetrics: MetricsSummary = {
       lead_minutes: lead,
-      rainfall_rate_mmh: m.rainfall_rate_mmh ?? (scenarioId === 'S4' ? Math.max(0, 90 - lead * 0.35) : (scenarioId === 'REALTIME' ? (telemetry?.precip_rate_mmh ?? 38.5) : 35.0)),
-      peak_depth_m: m.peak_depth_m ?? 0.61,
-      flooded_area_m2: m.flooded_area_m2 ?? 384000,
-      dry_roads_count: dryCount,
-      passable_roads_count: cautCount || 34,
-      impassable_roads_count: impCount || 18,
-      surcharged_nodes_count: m.surcharged_nodes_count ?? 48,
-      storage_volume_m3: m.storage_volume_m3 ?? 124000,
-      outfall_q_m3s: m.outfall_q_m3s ?? 82.5,
-      active_model: m.active_model || 'Hydrodynamic (2D)',
-      dataset_source: m.dataset_source || 'REAL_OBSERVED',
+      rainfall_rate_mmh: m.rainfall_rate_mmh ?? data.rainfall?.current_intensity_mmh ?? 0.0,
+      peak_depth_m: m.peak_depth_m ?? 0.0,
+      flooded_area_m2: m.flooded_area_m2 ?? 0.0,
+      dry_roads_count: m.dry_roads_count ?? dryCount,
+      passable_roads_count: m.passable_roads_count ?? cautCount,
+      impassable_roads_count: m.impassable_roads_count ?? impCount,
+      unknown_hazard_roads_count: m.unknown_hazard_roads_count ?? 0,
+      surcharged_nodes_count: m.surcharged_nodes_count ?? 0,
+      storage_volume_m3: m.storage_volume_m3 ?? 0.0,
+      outfall_q_m3s: m.outfall_q_m3s ?? 0.0,
+      max_velocity_ms: m.max_velocity_ms ?? 0.0,
+      mass_closure_error_pct: m.mass_closure_error_pct ?? data.validation?.mass_balance?.mass_closure_error_pct ?? null,
+      flood_trend: m.flood_trend || 'STABLE',
+      is_interpolated: Boolean(data.is_interpolated),
+      validation_status: data.validation?.validation_status || 'NEEDS REVIEW',
+      active_model: m.active_model || 'Hydrodynamic (2D SWE)',
+      dataset_source: m.dataset_source || 'SYNTHETIC_DESIGN',
     };
 
     let gridObj: any = undefined;
@@ -240,11 +246,15 @@ export const App: React.FC = () => {
       const interpMetrics: MetricsSummary = {
         ...lowerFrame.metrics,
         lead_minutes: exactLead,
+        is_interpolated: true,
         peak_depth_m: lowerFrame.metrics.peak_depth_m * (1 - alpha) + upperFrame.metrics.peak_depth_m * alpha,
         flooded_area_m2: Math.round(lowerFrame.metrics.flooded_area_m2 * (1 - alpha) + upperFrame.metrics.flooded_area_m2 * alpha),
         rainfall_rate_mmh: lowerFrame.metrics.rainfall_rate_mmh * (1 - alpha) + upperFrame.metrics.rainfall_rate_mmh * alpha,
         outfall_q_m3s: lowerFrame.metrics.outfall_q_m3s * (1 - alpha) + upperFrame.metrics.outfall_q_m3s * alpha,
         storage_volume_m3: lowerFrame.metrics.storage_volume_m3 * (1 - alpha) + upperFrame.metrics.storage_volume_m3 * alpha,
+        impassable_roads_count: Math.round(lowerFrame.metrics.impassable_roads_count * (1 - alpha) + upperFrame.metrics.impassable_roads_count * alpha),
+        passable_roads_count: Math.round(lowerFrame.metrics.passable_roads_count * (1 - alpha) + upperFrame.metrics.passable_roads_count * alpha),
+        dry_roads_count: Math.round(lowerFrame.metrics.dry_roads_count * (1 - alpha) + upperFrame.metrics.dry_roads_count * alpha),
       };
 
       const blendedFrame: CachedFrame = {
@@ -344,10 +354,15 @@ export const App: React.FC = () => {
     }
   }, [getInterpolatedFrame, parseFramePayload]);
 
-  // Load City Data
+  // Load City Data (strictly invalidates cached frames & stale state on city switch)
   const loadCityData = useCallback(async (city: CityId) => {
     setIsLoading(true);
     setLoadingMessage(`Loading High-Precision GIS Topography & Drainage Network for ${city}...`);
+    frameCacheRef.current.clear();
+    setBufferedLeads([]);
+    setActiveRoute(null);
+    setDepthGrid(null);
+    setRoadImpacts({});
     try {
       await fetch('/api/v1/city/switch', {
         method: 'POST',
@@ -367,14 +382,15 @@ export const App: React.FC = () => {
       if (metaRes.ok) {
         const m = await metaRes.json();
         setCityMeta(m);
-        if (m.grid_dimensions) {
+        if (m.grid_spec?.bounds) {
+          const b = m.grid_spec.bounds;
           setGridMeta({
-            origin_x: m.origin_utm[0],
-            origin_y: m.origin_utm[1],
-            width: m.grid_dimensions[0],
-            height: m.grid_dimensions[1],
-            cell_size_m: m.cell_size_m,
-            crs: m.crs,
+            origin_x: b[0],
+            origin_y: b[1],
+            width: m.grid_spec.width,
+            height: m.grid_spec.height,
+            cell_size_m: m.grid_spec.cell_size_m,
+            crs: m.grid_spec.crs_wkt_or_epsg,
           });
         }
       }
@@ -441,38 +457,41 @@ export const App: React.FC = () => {
       });
       if (res.ok) {
         const routeData = await res.json();
-        const waypoints = routeData.waypoints || routeData.flood_aware?.coordinates || [origin, destination];
+        const found = Boolean(routeData.route_found ?? routeData.flood_aware?.route_found ?? false);
+        const waypoints = found ? (routeData.waypoints || routeData.flood_aware?.coordinates || []) : [];
         setActiveRoute({
-          route_found: true,
-          status: routeData.comparison?.status || 'PASSABLE',
+          route_found: found,
+          status: routeData.comparison?.status || (found ? 'PASSABLE' : 'NO_SAFE_ROUTE'),
           mode: mode,
-          total_distance_m: routeData.total_distance_m || routeData.flood_aware?.length_m || 2400,
-          estimated_travel_time_min: routeData.estimated_travel_time_min || Math.round((routeData.flood_aware?.travel_time_s || 300) / 60),
+          total_distance_m: routeData.total_distance_m ?? routeData.flood_aware?.length_m ?? 0,
+          estimated_travel_time_min: routeData.estimated_travel_time_min ?? Math.round((routeData.flood_aware?.travel_time_s || 0) / 60),
           max_encountered_depth_m: routeData.max_encountered_depth_m ?? routeData.flood_aware?.max_flood_depth_m ?? 0.0,
-          safety_status: routeData.safety_status || (routeData.flood_aware?.is_passable ? 'SAFE' : 'HAZARDOUS'),
+          safety_status: routeData.safety_status || (found ? 'SAFE' : 'NO_SAFE_ROUTE'),
           baseline: routeData.baseline ? {
-            distance_m: routeData.baseline.length_m || 2100,
-            travel_time_min: Math.round((routeData.baseline.travel_time_s || 240) / 60),
-            max_depth_m: routeData.baseline.max_flood_depth_m || 0.45,
+            distance_m: routeData.baseline.length_m ?? 0,
+            travel_time_min: Math.round((routeData.baseline.travel_time_s || 0) / 60),
+            max_depth_m: routeData.baseline.max_flood_depth_m ?? 0,
           } : undefined,
           flood_aware: routeData.flood_aware ? {
-            distance_m: routeData.flood_aware.length_m || 2400,
-            travel_time_min: Math.round((routeData.flood_aware.travel_time_s || 300) / 60),
-            max_depth_m: routeData.flood_aware.max_flood_depth_m || 0.02,
+            distance_m: routeData.flood_aware.length_m ?? 0,
+            travel_time_min: Math.round((routeData.flood_aware.travel_time_s || 0) / 60),
+            max_depth_m: routeData.flood_aware.max_flood_depth_m ?? 0,
           } : undefined,
           difference: routeData.comparison ? {
-            additional_distance_m: routeData.comparison.detour_distance_m || 250,
-            additional_travel_time_min: Math.round((routeData.comparison.detour_time_s || 60) / 60),
+            additional_distance_m: routeData.comparison.detour_distance_m ?? 0,
+            additional_travel_time_min: Math.round((routeData.comparison.detour_time_s || 0) / 60),
           } : undefined,
-          waypoints: waypoints,
+          waypoints,
           segments: routeData.segments || [],
-          itinerary: routeData.itinerary && routeData.itinerary.length > 0 ? routeData.itinerary : [
-            'Depart Origin via high-elevation arterial corridor (Dry)',
-            'Avoid low-lying underpasses and surcharged drainage culverts',
-            'Take safe bypass corridor (surface clear, max depth < 10 cm)',
-            'Arrive at Destination safely with zero vehicular wading hazard'
-          ],
-          provenance_label: 'UFNS_A_STAR_ROUTING',
+          itinerary: routeData.itinerary && routeData.itinerary.length > 0 ? routeData.itinerary : (
+            found
+              ? [
+                  `Route evaluated against ${vehicleProfile} wading & D*V hazard policy (${routeData.threshold_source || 'B13'}).`,
+                  `Max sampled road flood depth: ${(routeData.max_encountered_depth_m ?? 0).toFixed(2)} m.`,
+                ]
+              : ['No safe passable corridor found under active flood hazard threshold.']
+          ),
+          provenance_label: routeData.validation_status || 'NEEDS REVIEW',
         });
       }
     } catch (e) {
@@ -592,6 +611,7 @@ export const App: React.FC = () => {
             destCoord={destCoord}
             activeTab={activeTab}
             activeScenarioId={activeScenarioId}
+            metrics={metrics}
           />
         </div>
       </div>

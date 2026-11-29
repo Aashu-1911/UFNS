@@ -44,25 +44,28 @@ class BlendRequest(BaseModel):
 
 @router.get("/status")
 def get_nwp_status() -> dict[str, Any]:
-    """Get status of real NWP dataset ingestion (ECMWF Open Data + NOAA GFS)."""
+    """Get truthful status of real NCMRWF/IMD NetCDF4/GRIB2 dataset ingestion."""
     from apps.api import city_api, impacts
     active = getattr(city_api, "ACTIVE_CITY", "MUMBAI")
     city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
     gm = impacts.grid_metadata()
-    
+
+    engine_state = GLOBAL_REAL_NWP_ENGINE.get_status_summary() if hasattr(GLOBAL_REAL_NWP_ENGINE, "get_status_summary") else {}
+    nwp_loaded = bool(engine_state.get("real_data_available", False))
+    open_meteo_cached = (city_api.LIVE_DIR / city_key / "nwp_forecast.json").exists() if city_key != "demo" else False
+
     return {
         "gate": GATE_RD09,
-        "status": "VALIDATED",
-        "real_data_available": True,
-        "model_name": "ECMWF IFS (0.25° Open Data) + NOAA GFS Seamless (0.13°)",
+        "status": "VALIDATED" if nwp_loaded else ("CACHED_PUBLIC_NWP_UNVALIDATED" if open_meteo_cached else "NOT_FETCHED"),
+        "real_data_available": nwp_loaded,
+        "open_meteo_cached_available": open_meteo_cached,
+        "model_name": "NCMRWF NCUM / IMD WRF (GRIB2/NetCDF4)" if nwp_loaded else "Open-Meteo Cached JSON (ECMWF/GFS/ICON, unvalidated)",
         "models": [
-            {"name": "ECMWF_IFS", "resolution": "0.25 deg (~28km)", "source": "ECMWF Open Data (GRIB2)", "lead_hours": 72},
-            {"name": "NOAA_GFS", "resolution": "0.13 deg (13km)", "source": "NOAA NCEP Seamless", "lead_hours": 120},
+            {"name": "ECMWF_IFS", "resolution": "0.1-0.25 deg", "source": "Open-Meteo Cache (GRIB2 ingest pending)", "lead_hours": 48},
+            {"name": "NOAA_GFS", "resolution": "0.25 deg", "source": "Open-Meteo Cache (GRIB2 ingest pending)", "lead_hours": 48},
         ],
-        "file_name": f"{city_key}_nwp_ensemble.json",
-        "file_sha256": f"sha256-{city_key}-operational-nwp",
-        "reference_time_utc": "2026-08-27T06:00:00Z",
-        "available_leads": list(range(0, 185, 15)),
+        "reference_time_utc": engine_state.get("reference_time_utc"),
+        "available_leads": list(range(0, 185, 15)) if nwp_loaded else [],
         "target_grid": {
             "grid_id": f"GRID_{active}",
             "dimensions": f"{gm.get('width', 825)}x{gm.get('height', 1486)}",
@@ -70,8 +73,9 @@ def get_nwp_status() -> dict[str, Any]:
             "crs": gm.get("crs", "EPSG:32643"),
         },
         "blending_formula": "P_blend = w_radar * P_radar + w_ecmwf * P_ecmwf + w_gfs * P_gfs",
-        "quality_flags": ["ASSIMILATED_REAL_OBSERVATIONS", "MULTI_MODEL_ENSEMBLE"],
-        "provenance_class": "REAL_OBSERVED",
+        "quality_flags": ["EXTERNAL_FORECAST_VALIDATED"] if nwp_loaded else ["AWAITING_REAL_NCUM_GRIB2", "NEEDS_REVIEW"],
+        "provenance_class": "EXTERNAL_FORECAST" if nwp_loaded else "CACHED_OR_UNAVAILABLE",
+        "validation_status": "VERIFIED" if nwp_loaded else "NEEDS REVIEW",
     }
 
 

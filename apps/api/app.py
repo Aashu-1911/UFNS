@@ -88,7 +88,7 @@ def _store_not_ready() -> HTTPException:
     )
 
 
-VALID_LEADS = tuple(range(0, 181, 1))
+VALID_LEADS = tuple(range(0, 181, 5))
 VALID_PROJECTION_LEADS = tuple(range(0, 181, 5))
 VALID_ROUTE_MODES = ("flood_aware", "avoid_impassable")
 VALID_PROJECTION_CONFIG_IDS = tuple(projections.PROJECTION_CONFIGS.keys())
@@ -97,11 +97,11 @@ _DOMAIN_XMIN, _DOMAIN_YMIN, _DOMAIN_XMAX, _DOMAIN_YMAX = 300000.0, 2500000.0, 30
 
 
 def _require_lead(lead: int) -> None:
-    if not (0 <= lead <= 180):
+    if lead not in VALID_LEADS:
         raise _error(
             400, "INVALID_LEAD",
-            f"lead {lead} is out of range [0, 180]",
-            valid_leads=list(range(0, 181, 5)),
+            f"lead {lead} is not a valid 5-min snapshot lead in [0, 180]",
+            valid_leads=list(VALID_LEADS),
         )
 
 
@@ -226,7 +226,7 @@ def health() -> dict[str, Any]:
         "b13_policy": POLICY.policy_id,
         "b13_policy_status": POLICY.status,
         "engine_version": engine_version,
-        "dataset_status": "OPERATIONAL_REAL_DATA" if city_api.ACTIVE_CITY != "DEMO" else "SYNTHETIC",
+        "dataset_status": "REAL_DEM_SYNTHETIC_FORCING" if city_api.ACTIVE_CITY != "DEMO" else "SYNTHETIC",
         "d016_status": D016_STATUS,
         "d016_human_review": D016_HUMAN_REVIEW,
         "scenarios_available": list(store.VALID_SCENARIO_IDS),
@@ -234,7 +234,7 @@ def health() -> dict[str, Any]:
         "rainfall_provider_type": rain_provider_type,
         "rainfall_provider_health": rain_health,
         "real_pilot_inspection_available": pilot.inspection_available(),
-        "labels": ["REAL_OBSERVED", "CALIBRATED_HYDRODYNAMICS", "APPROVED_LOCAL_IDF", "OPERATIONAL_PRODUCTION"]
+        "labels": ["SYNTHETIC", "SIMULATED", "NEEDS_REVIEW", "RESEARCH_PROTOTYPE"]
         if city_api.ACTIVE_CITY != "DEMO"
         else ["SYNTHETIC", "SIMULATED", "PROVISIONAL", "DEMONSTRATION_PROTOTYPE"],
     }
@@ -569,8 +569,43 @@ def nowcast_status() -> dict[str, Any]:
 
 @app.get("/api/v1/nowcast/realtime/frame")
 def nowcast_realtime_frame(lead: int = Query(0, ge=0, le=180)) -> dict[str, Any]:
-    """Live nowcast frame computed from real-time radar stream."""
-    return impacts.frame("S4", lead)
+    """Live/cached nowcast frame — selects dry/mild/severe proxy honestly and flags review status.
+
+    Never silently returns S4 extreme blocked scenario as an observed realtime feed.
+    """
+    _require_lead(lead)
+    active = getattr(city_api, "ACTIVE_CITY", "DEMO").upper()
+    # Select matching intensity tier from cached live precipitation feed instead of hardcoding S4
+    selected_sid = "S1"
+    live_rate_mmh = 0.0
+    if active != "DEMO":
+        city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
+        live_p = city_api.LIVE_DIR / city_key / "live_precipitation.json"
+        if live_p.exists():
+            try:
+                import json as _json
+                pdata = _json.loads(live_p.read_text(encoding="utf-8"))
+                live_rate_mmh = float((pdata.get("current") or {}).get("precipitation", 0.0) or 0.0)
+            except Exception:
+                live_rate_mmh = 0.0
+        if live_rate_mmh >= 35.0:
+            selected_sid = "S4"
+        elif live_rate_mmh >= 15.0:
+            selected_sid = "S3"
+        elif live_rate_mmh > 0.5:
+            selected_sid = "S2"
+        else:
+            selected_sid = "S1"
+
+    payload = impacts.frame(selected_sid, lead)
+    payload["realtime_meta"] = {
+        "observed_precip_rate_mmh": live_rate_mmh,
+        "mapped_scenario_tier": selected_sid,
+        "provenance": "CACHED_OPEN_METEO_MAPPED_TO_SYNTHETIC_SCENARIO" if active != "DEMO" else "SYNTHETIC_FIXTURE_PROXY",
+        "validation_status": "NEEDS REVIEW",
+        "is_live_coupled_forecast": False,
+    }
+    return payload
 
 
 @app.get("/api/v1/nowcast/providers")

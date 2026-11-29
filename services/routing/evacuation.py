@@ -391,12 +391,23 @@ class EvacuationEngine:
 
         for shelter in shelter_list:
             if is_mumbai_pt or is_vj_pt:
-                dx = float(shelter.coordinates_utm[0] - origin_utm[0])
-                dy = float(shelter.coordinates_utm[1] - origin_utm[1])
-                dist_m = float(math.sqrt(dx * dx + dy * dy)) * 1.35  # Manhattan street winding factor
-                speed_ms = (profile.max_speed_kmh * 0.75 * 1000.0) / 3600.0
-                travel_s = dist_m / max(speed_ms, 1.0)
-                t_min = travel_s / 60.0
+                from services.routing.city_router import route_city_corridor
+
+                target_city_key = "mumbai" if is_mumbai_pt else "vijayawada"
+                fa = route_city_corridor(
+                    city_key=target_city_key,
+                    scenario_id=scenario_id,
+                    lead_minutes=lead_minutes,
+                    origin_utm=(float(origin_utm[0]), float(origin_utm[1])),
+                    destination_utm=(float(shelter.coordinates_utm[0]), float(shelter.coordinates_utm[1])),
+                    vehicle_profile=profile.profile_id,
+                    max_depth_override=profile.max_depth_m,
+                )
+                if not fa.get("route_found") or not fa.get("is_passable"):
+                    continue
+                t_s = float(fa.get("travel_time_s", 0.0))
+                t_min = t_s / 60.0
+                dist_m = float(fa.get("length_m", 0.0))
                 route_res = {
                     "is_viable": True,
                     "profile": profile.to_dict(),
@@ -404,15 +415,17 @@ class EvacuationEngine:
                     "destination_utm": list(shelter.coordinates_utm),
                     "scenario_id": scenario_id,
                     "lead_minutes": lead_minutes,
-                    "travel_time_seconds": round(travel_s, 1),
+                    "travel_time_seconds": round(t_s, 1),
                     "travel_time_minutes": round(t_min, 2),
                     "total_distance_m": round(dist_m, 1),
-                    "average_speed_kmh": round(profile.max_speed_kmh * 0.75, 1),
-                    "max_depth_encountered_m": 0.04,
-                    "path_nodes": [],
-                    "path_segment_ids": [],
-                    "polyline_utm": [list(origin_utm), list(shelter.coordinates_utm)],
-                    "status_message": f"Safe evacuation route to {shelter.name}.",
+                    "average_speed_kmh": round((dist_m / t_s * 3.6) if t_s > 0 else profile.max_speed_kmh, 1),
+                    "max_depth_encountered_m": float(fa.get("max_flood_depth_m", 0.0)),
+                    "max_dv_encountered_m2s": float(fa.get("max_dv_m2s", 0.0)),
+                    "path_nodes": fa.get("path_nodes", []),
+                    "path_segment_ids": fa.get("path_segment_ids", []),
+                    "polyline_utm": fa.get("coordinates", [list(origin_utm), list(shelter.coordinates_utm)]),
+                    "status_message": f"Flood-aware Dijkstra road route to {shelter.name}.",
+                    "validation_status": "NEEDS REVIEW",
                 }
                 candidates.append({
                     "shelter": shelter.to_dict(),

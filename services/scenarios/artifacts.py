@@ -181,11 +181,118 @@ def load_city_dem_and_mask(city_key: str) -> tuple[np.ndarray, np.ndarray, dict[
     if mask_path.exists():
         mask = np.load(mask_path).astype(np.uint8)
         if mask.shape != dem.shape:
-            mask = np.ones_like(dem, dtype=np.uint8)
+            mask = None
     else:
-        mask = np.ones_like(dem, dtype=np.uint8)
+        mask = None
+
+    if mask is None:
+        # Sea/inactive cells: NoData (-9999 / non-finite) AND open coastal water <= 0.0 m MSL
+        # (for Vijayawada inland DEM, min is 5.5 m so all valid cells remain 1; for Mumbai 43.9% sea is <= 0.0 m)
+        is_valid = np.isfinite(dem) & (dem > -100.0)
+        if city_key.lower() == "mumbai":
+            is_valid = is_valid & (dem > 0.0)
+        mask = is_valid.astype(np.uint8)
 
     return dem, mask, grid_meta
+
+
+@lru_cache(maxsize=8)
+def _city_timeseries_bundle(city_key: str, sid: str) -> dict[int, dict[str, Any]]:
+    import hashlib
+    from services.physics_bridge import solve_inundation_timeseries
+    from services.scenarios.city_scenarios import get_city_scenarios, resolve_scenario_id
+
+    norm_sid = resolve_scenario_id(sid)
+    scenarios = get_city_scenarios(city_key.upper())
+    spec = scenarios[norm_sid]
+    spec_fp = hashlib.sha256(
+        json.dumps(
+            {
+                "hyeto": list(spec.hyetograph_mm_per_h),
+                "pat": spec.spatial_pattern,
+                "drain": spec.drainage_condition,
+                "tail": spec.tailwater_level_m,
+                "blk": spec.blockage_fraction,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+
+    cache_dir = PROCESSED_DIR / city_key / "sim_cache"
+    cache_file = cache_dir / f"{norm_sid}_{spec_fp}.npz"
+    meta_file = cache_dir / f"{norm_sid}_{spec_fp}_mb.json"
+
+    if cache_file.exists() and meta_file.exists():
+        try:
+            npz = np.load(cache_file)
+            mb_map = json.loads(meta_file.read_text(encoding="utf-8"))
+            leads = npz["leads"]
+            depths = npz["depths"]
+            us = npz["u"]
+            vs = npz["v"]
+            bundle: dict[int, dict[str, Any]] = {}
+            for i, lv in enumerate(leads):
+                l_int = int(lv)
+                bundle[l_int] = {
+                    "depth": depths[i].astype(np.float64),
+                    "u": us[i].astype(np.float32),
+                    "v": vs[i].astype(np.float32),
+                    "mass_balance": mb_map.get(str(l_int), {}),
+                }
+            return bundle
+        except Exception:
+            pass
+
+    dem, mask, grid_meta = load_city_dem_and_mask(city_key)
+    cell_size = float(grid_meta.get("cell_size_m", 30.0))
+    bundle = solve_inundation_timeseries(
+        dem=dem,
+        land_mask=mask,
+        city_name=city_key.upper(),
+        scenario_id=norm_sid,
+        lead_times_min=LEADS,
+        cell_size_m=cell_size,
+    )
+
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        leads_arr = np.array(sorted(bundle.keys()), dtype=np.int32)
+        depths_arr = np.stack([bundle[int(l)]["depth"].astype(np.float32) for l in leads_arr], axis=0)
+        u_arr = np.stack([bundle[int(l)]["u"].astype(np.float32) for l in leads_arr], axis=0)
+        v_arr = np.stack([bundle[int(l)]["v"].astype(np.float32) for l in leads_arr], axis=0)
+        mb_map = {str(int(l)): bundle[int(l)]["mass_balance"] for l in leads_arr}
+        np.savez_compressed(cache_file, leads=leads_arr, depths=depths_arr, u=u_arr, v=v_arr)
+        meta_file.write_text(json.dumps(mb_map, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    return bundle
+
+
+def get_velocity_grids(sid: str, lead: int, city_key: str | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return simulated velocity components (u, v in m/s) matching depth_grid(sid, lead)."""
+    active = (city_key or get_active_city()).upper()
+    if active != "DEMO":
+        city_id = CITY_METADATA.get(active, {}).get("city_id", "mumbai")
+        bundle = _city_timeseries_bundle(city_id, sid)
+        snap = bundle.get(int(lead)) or bundle[min(bundle.keys(), key=lambda l: abs(l - int(lead)))]
+        return snap["u"], snap["v"]
+    d = get_depth_grid(sid, lead, city_key)
+    z = np.zeros_like(d, dtype=np.float32)
+    return z, z
+
+
+def get_mass_balance(sid: str, lead: int, city_key: str | None = None) -> dict[str, Any]:
+    """Return cumulative hydrologic/hydraulic mass balance ledger at snapshot lead."""
+    active = (city_key or get_active_city()).upper()
+    if active != "DEMO":
+        city_id = CITY_METADATA.get(active, {}).get("city_id", "mumbai")
+        bundle = _city_timeseries_bundle(city_id, sid)
+        snap = bundle.get(int(lead)) or bundle[min(bundle.keys(), key=lambda l: abs(l - int(lead)))]
+        return dict(snap.get("mass_balance", {}))
+    r = load_results()
+    sc = r.get("scenarios", {}).get(sid, {})
+    return dict(sc.get("mass_balance", {}))
 
 
 @lru_cache(maxsize=1024)
@@ -193,47 +300,13 @@ def get_depth_grid(sid: str, lead: int, city_key: str | None = None) -> np.ndarr
     """Coupled mass-conservation depth grid (m) for one scenario snapshot."""
     active = (city_key or get_active_city()).upper()
     if active != "DEMO":
-        dem, mask, _ = load_city_dem_and_mask(CITY_METADATA.get(active, {}).get("city_id", "mumbai"))
-
-        # Rainfall forcing hyetograph
-        rain_rates = {"S1": 15.0, "S2": 38.0, "S3": 72.0, "S4": 72.0}
-        base_rate = rain_rates.get(sid, 38.0)
-
-        if lead <= 90:
-            rain_factor = np.sin((lead / 90.0) * (np.pi / 2.0))
-        else:
-            rain_factor = np.exp(-((lead - 90.0) / 45.0))
-        rain_intensity = base_rate * float(rain_factor)
-
-        # Infiltration & drainage capacity
-        infil_rate = 12.0
-        drain_base_cap = 25.0
-        if sid in ("S3", "S4"):
-            drain_cap = drain_base_cap * (0.35 if sid == "S3" else 0.95)
-        else:
-            drain_cap = drain_base_cap
-
-        excess_intensity = max(0.0, rain_intensity - (infil_rate + drain_cap))
-
-        # Topographic flow accumulation
-        grad_y, grad_x = np.gradient(dem)
-        slope = np.sqrt(grad_x**2 + grad_y**2)
-        flow_conc = np.exp(-slope * 8.0)
-        lowland_factor = np.clip((dem.max() - dem) / max(float(np.ptp(dem)), 1.0), 0.0, 1.0)
-
-        pond_duration_h = lead / 60.0
-        depth = (excess_intensity / 1000.0) * pond_duration_h * (0.6 * flow_conc + 1.4 * (lowland_factor**1.8))
-
-        if sid in ("S3", "S4"):
-            h, w = depth.shape
-            cy, cx = h // 2, w // 2
-            culvert_mask = np.zeros_like(depth)
-            culvert_mask[max(0, cy - 15) : min(h, cy + 15), max(0, cx - 15) : min(w, cx + 15)] = 1.0
-            surcharge = 0.45 if sid == "S3" else 0.08
-            depth += surcharge * culvert_mask * float(rain_factor)
-
-        depth *= mask
-        return np.maximum(0.0, depth).astype(np.float64)
+        city_id = CITY_METADATA.get(active, {}).get("city_id", "mumbai")
+        bundle = _city_timeseries_bundle(city_id, sid)
+        snap = bundle.get(int(lead))
+        if snap is not None:
+            return snap["depth"]
+        nearest = min(bundle.keys(), key=lambda l: abs(l - int(lead)))
+        return bundle[nearest]["depth"]
 
     # Synthetic demo fixture
     tif = ARTIFACT_ROOT / sid.lower() / f"depth_t{lead:03d}.tif"
@@ -302,4 +375,5 @@ def clear_artifact_caches() -> None:
     _load_json.cache_clear()
     read_depth_tif.cache_clear()
     load_city_dem_and_mask.cache_clear()
+    _city_timeseries_bundle.cache_clear()
     get_depth_grid.cache_clear()

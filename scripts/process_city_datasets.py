@@ -487,38 +487,19 @@ def process_roads(city: str, spec: dict, dem: np.ndarray, transform: rasterio.Af
 # ---------------------------------------------------------------------------
 
 def process_scenarios(city: str, spec: dict) -> dict:
-    print(f"  [4/4] Generating Kothyari-Garde & Sherman Scenarios ...")
-    idf_path = spec["raw_dir"] / spec["idf_raw"]
-    with open(idf_path, "r", encoding="utf-8") as f:
-        idf_data = json.load(f)
+    print(f"  [4/4] Generating Validated City-Specific Scenarios (S1-S4) ...")
+    from services.scenarios.validator import build_validated_scenario_envelope
+    from services.scenarios.city_scenarios import get_city_scenarios
 
+    scenarios_map = get_city_scenarios(city)
     scenarios = {}
-    scenarios_meta = idf_data.get("scenarios_3hr", {})
-    for sc_id, meta in scenarios_meta.items():
-        hyetograph = synthesize_alternating_block_hyetograph(
-            total_depth_mm=meta["total_depth_mm"],
-            duration_minutes=180,
-            interval_minutes=15,
-            city_id=city,
-            return_period_years=meta["return_period_yr"],
-        )
-        scenarios[sc_id] = {
-            "scenario_id": sc_id,
-            "city": city,
-            "return_period_years": meta["return_period_yr"],
-            "total_depth_mm": meta["total_depth_mm"],
-            "peak_intensity_mm_per_h": max(hyetograph),
-            "duration_minutes": 180,
-            "interval_minutes": 15,
-            "hyetograph_mm_per_h": hyetograph,
-            "drainage_condition": "BLOCKED" if "Blocked" in sc_id else "NORMAL",
-            "provenance": "APPROVED_LOCAL_IDF",
-        }
+    for sc_id in scenarios_map:
+        scenarios[sc_id] = build_validated_scenario_envelope(city, sc_id)
 
     with open(spec["out_dir"] / "scenarios.json", "w", encoding="utf-8") as f:
         json.dump({"city": city, "scenarios": scenarios}, f, indent=2)
 
-    print(f"        -> Scenarios S1-S4 hyetographs generated -> scenarios.json")
+    print(f"        -> Scenarios S1-S4 validated and saved -> scenarios.json")
     return scenarios
 
 

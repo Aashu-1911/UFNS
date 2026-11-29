@@ -25,7 +25,7 @@ interface HotspotItem {
   name: string;
   zone: string;
   depth_cm: number;
-  status: 'SUBMERGED' | 'CAUTION' | 'MONITORED';
+  status: 'SUBMERGED' | 'CAUTION' | 'MONITORED' | 'CLEAR';
   cause: string;
   coordinates_utm: [number, number];
 }
@@ -116,364 +116,112 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
 
   const isMumbai = activeCity !== 'VIJAYAWADA';
 
-  // Dynamic Scenario Scale Multiplier
-  const scenMultiplier =
-    activeScenarioId === 'S1' ? 0.22 :
-    activeScenarioId === 'S2' ? 0.50 :
-    activeScenarioId === 'S3' ? 0.85 : 1.25;
+  // Derive real sampled depth & status near key city landmarks (zero synthetic multiplier guesswork)
+  const sampleCoordDepthCm = (utm: [number, number]): number => {
+    let maxM = 0.0;
+    for (const r of roads) {
+      if (!r.geometry || r.geometry.length === 0) continue;
+      const mid = r.geometry[Math.floor(r.geometry.length / 2)];
+      if (Math.abs(mid[0] - utm[0]) < 450 && Math.abs(mid[1] - utm[1]) < 450) {
+        const imp = roadImpacts[r.road_id];
+        if (imp && imp.max_depth_m != null && imp.max_depth_m > maxM) {
+          maxM = imp.max_depth_m;
+        }
+      }
+    }
+    return Math.round(maxM * 100);
+  };
 
-  // Dynamic Hotspots for active city scaled by scenario and timeline
+  const makeHotspot = (id: string, name: string, zone: string, cause: string, coords: [number, number]): HotspotItem => {
+    const depth_cm = sampleCoordDepthCm(coords);
+    return {
+      id,
+      name,
+      zone,
+      depth_cm,
+      status: depth_cm >= 30 ? 'SUBMERGED' : depth_cm >= 15 ? 'CAUTION' : 'CLEAR',
+      cause: depth_cm >= 15 ? cause : 'No significant overland ponding above 15 cm sampled at current lead.',
+      coordinates_utm: coords,
+    };
+  };
+
   const mumbaiHotspots: HotspotItem[] = [
-    {
-      id: 'H1',
-      name: 'Hindmata Cinema Junction, Dadar',
-      zone: 'F/South Ward (Low-Lying Basin)',
-      depth_cm: Math.max(3, Math.round((15 + (currentLead / 180) * 48) * scenMultiplier)),
-      status: (15 + (currentLead / 180) * 48) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Bowl depression; 1D drain conduit C_0104 choked with marine tide lock.',
-      coordinates_utm: [275800.0, 2103900.0],
-    },
-    {
-      id: 'H2',
-      name: "Gandhi Market, King's Circle",
-      zone: 'F/North Ward (Matunga Central)',
-      depth_cm: Math.max(2, Math.round((10 + (currentLead / 180) * 45) * scenMultiplier)),
-      status: (10 + (currentLead / 180) * 45) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Surcharged culvert under railway lines, arterial roadway pooling.',
-      coordinates_utm: [276600.0, 2105100.0],
-    },
-    {
-      id: 'H3',
-      name: 'Milan Subway Underpass',
-      zone: 'H/West Ward (Santacruz)',
-      depth_cm: Math.max(4, Math.round((20 + (currentLead / 180) * 55) * scenMultiplier)),
-      status: (20 + (currentLead / 180) * 55) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Sub-sea-level elevation under railway tracks; pumps at 100% load.',
-      coordinates_utm: [272600.0, 2110200.0],
-    },
-    {
-      id: 'H4',
-      name: 'Andheri Subway & SV Road Link',
-      zone: 'K/West Ward (Andheri)',
-      depth_cm: Math.max(3, Math.round((12 + (currentLead / 180) * 52) * scenMultiplier)),
-      status: (12 + (currentLead / 180) * 52) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Surface runoff bottleneck; manholes surcharging onto vehicular lanes.',
-      coordinates_utm: [271800.0, 2114100.0],
-    },
-    {
-      id: 'H5',
-      name: 'Dharavi T-Junction & Mithi Corridor',
-      zone: 'G/North Ward (Mahim Creek)',
-      depth_cm: Math.max(2, Math.round((8 + (currentLead / 180) * 40) * scenMultiplier)),
-      status: (8 + (currentLead / 180) * 40) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Mithi River tidal backwater impeding gravity drainage outfall.',
-      coordinates_utm: [275100.0, 2106300.0],
-    },
-    {
-      id: 'H6',
-      name: 'Sion Station Railway Culvert',
-      zone: 'F/North Ward (Sion Lowlands)',
-      depth_cm: Math.max(2, Math.round((5 + (currentLead / 180) * 38) * scenMultiplier)),
-      status: (5 + (currentLead / 180) * 38) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Silt accumulation in heritage stone arched culvert.',
-      coordinates_utm: [276900.0, 2105700.0],
-    },
+    makeHotspot('H1', 'Hindmata Cinema Junction, Dadar', 'F/South Ward (Low-Lying Basin)', 'Bowl depression; marine tailwater + drainage exceedance.', [275800.0, 2103900.0]),
+    makeHotspot('H2', "Gandhi Market, King's Circle", 'F/North Ward (Matunga Central)', 'Rail culvert constriction and arterial depression ponding.', [276600.0, 2105100.0]),
+    makeHotspot('H3', 'Milan Subway Underpass', 'H/West Ward (Santacruz)', 'Low-elevation railway underpass catchment concentration.', [272600.0, 2110200.0]),
+    makeHotspot('H4', 'Andheri Subway & SV Road Link', 'K/West Ward (Andheri)', 'Urban surface runoff bottleneck at underpass approach.', [271800.0, 2114100.0]),
+    makeHotspot('H5', 'Dharavi T-Junction & Mithi Corridor', 'G/North Ward (Mahim Creek)', 'Mithi estuary tidal backwater impeding outfall head.', [275100.0, 2106300.0]),
+    makeHotspot('H6', 'Sion Station Railway Culvert', 'F/North Ward (Sion Lowlands)', 'Surcharged low-slope collector drainage zone.', [276900.0, 2105700.0]),
   ];
 
   const vijayawadaHotspots: HotspotItem[] = [
-    {
-      id: 'VH1',
-      name: 'Old City Canal Embankment Road',
-      zone: 'Zone 1 (Eluru Canal Basin)',
-      depth_cm: Math.max(3, Math.round((10 + (currentLead / 180) * 45) * scenMultiplier)),
-      status: (10 + (currentLead / 180) * 45) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Krishna river canal backwater overflowing low embankment.',
-      coordinates_utm: [461200.0, 1824100.0],
-    },
-    {
-      id: 'VH2',
-      name: 'Pandit Nehru Bus Station (PNBS) Approach',
-      zone: 'Zone 2 (Central Transit Corridor)',
-      depth_cm: Math.max(2, Math.round((8 + (currentLead / 180) * 38) * scenMultiplier)),
-      status: (8 + (currentLead / 180) * 38) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'High impervious surface runoff pooling at terminal entry.',
-      coordinates_utm: [462400.0, 1825200.0],
-    },
-    {
-      id: 'VH3',
-      name: 'Benz Circle Underpass',
-      zone: 'Zone 3 (MG Road Junction)',
-      depth_cm: Math.max(2, Math.round((5 + (currentLead / 180) * 35) * scenMultiplier)),
-      status: (5 + (currentLead / 180) * 35) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Local stormwater conduit overcapacity.',
-      coordinates_utm: [465800.0, 1827200.0],
-    },
-    {
-      id: 'VH4',
-      name: 'Gunadala Railway Underbridge',
-      zone: 'Zone 4 (Gunadala)',
-      depth_cm: Math.max(3, Math.round((15 + (currentLead / 180) * 46) * scenMultiplier)),
-      status: (15 + (currentLead / 180) * 46) * scenMultiplier > 25 ? 'SUBMERGED' : 'CAUTION',
-      cause: 'Low elevation under railway culvert with choked side drains.',
-      coordinates_utm: [464800.0, 1827900.0],
-    },
+    makeHotspot('VH1', 'Old City Canal Embankment Road', 'Zone 1 (Eluru Canal Basin)', 'Krishna/canal backwater reducing local drainage head.', [461200.0, 1824100.0]),
+    makeHotspot('VH2', 'Pandit Nehru Bus Station (PNBS) Approach', 'Zone 2 (Central Transit Corridor)', 'Low-lying impervious plaza runoff accumulation.', [462400.0, 1825200.0]),
+    makeHotspot('VH3', 'Benz Circle Underpass', 'Zone 3 (MG Road Junction)', 'Local stormwater conduit exceedance near peak.', [465800.0, 1827200.0]),
+    makeHotspot('VH4', 'Gunadala Railway Underbridge', 'Zone 4 (Gunadala)', 'Low underpass depression below surrounding terrain.', [464800.0, 1827900.0]),
   ];
 
   const activeHotspots = isMumbai ? mumbaiHotspots : vijayawadaHotspots;
 
-  // Drainage Pipelines & Outfalls Details (Dynamic by Scenario)
-  const mumbaiPipelines: PipelineDetail[] = [
-    {
-      id: 'C_0104',
-      name: 'Love Grove Trunk Conduit',
-      type: 'Box Culvert 3.2m x 2.4m',
-      diameter_mm: 3200,
-      capacity_pct: Math.min(185, Math.round((68 + (currentLead / 180) * 60) * scenMultiplier)),
-      backflow_head_m: +(2.1 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.85 ? 'SURCHARGING' : 'CRITICAL_LOAD',
-      outfall: 'Love Grove Marine Outfall (Arabian Sea)',
-      coordinates_utm: [273400.0, 2106200.0],
-    },
-    {
-      id: 'C_0891',
-      name: 'Milan Underpass Sump Drain',
-      type: 'Twin Circular RC Pipe',
-      diameter_mm: 1800,
-      capacity_pct: Math.min(195, Math.round((82 + (currentLead / 180) * 68) * scenMultiplier)),
-      backflow_head_m: +(3.4 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.5 ? 'SURCHARGING' : 'CRITICAL_LOAD',
-      outfall: 'Gazdarband Pumping Station',
-      coordinates_utm: [272550.0, 2110150.0],
-    },
-    {
-      id: 'C_0320',
-      name: 'Hindmata Dadar TT Nala Link',
-      type: 'Deep Masonry Open/Arch',
-      diameter_mm: 2400,
-      capacity_pct: Math.min(170, Math.round((64 + (currentLead / 180) * 62) * scenMultiplier)),
-      backflow_head_m: +(2.6 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.85 ? 'SURCHARGING' : 'CRITICAL_LOAD',
-      outfall: 'Britannia Outfall Floodgates',
-      coordinates_utm: [275750.0, 2104100.0],
-    },
-    {
-      id: 'C_0155',
-      name: 'Gandhi Market - Sion Culvert',
-      type: 'Twin Box Culvert 2.5m',
-      diameter_mm: 2500,
-      capacity_pct: Math.min(160, Math.round((58 + (currentLead / 180) * 58) * scenMultiplier)),
-      backflow_head_m: +(1.9 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.85 ? 'SURCHARGING' : 'OPERATIONAL',
-      outfall: 'Mahim Creek East Branch',
-      coordinates_utm: [276550.0, 2105150.0],
-    },
-    {
-      id: 'C_0770',
-      name: 'Andheri East-West Subway Sump',
-      type: 'High-Head Pressure Line',
-      diameter_mm: 1500,
-      capacity_pct: Math.min(190, Math.round((78 + (currentLead / 180) * 65) * scenMultiplier)),
-      backflow_head_m: +(3.1 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.5 ? 'SURCHARGING' : 'CRITICAL_LOAD',
-      outfall: 'Mogra Nala Arterial Outfall',
-      coordinates_utm: [271780.0, 2114050.0],
-    },
-    {
-      id: 'OF_001',
-      name: 'CleaveLand Bunder Tidal Gates',
-      type: 'Flap Gate Outfall Battery',
-      diameter_mm: 4000,
-      capacity_pct: Math.min(150, Math.round((52 + (currentLead / 180) * 50) * scenMultiplier)),
-      backflow_head_m: +(1.5 * scenMultiplier).toFixed(2),
-      status: activeScenarioId === 'S4' ? 'TIDE_LOCKED' : (scenMultiplier >= 0.85 ? 'CRITICAL_LOAD' : 'OPERATIONAL'),
-      outfall: 'Direct Marine Discharge (High Tide)',
-      coordinates_utm: [272900.0, 2104800.0],
-    },
-    {
-      id: 'OF_002',
-      name: 'Haji Ali Outfall Sluice',
-      type: 'Motorized Sluice Weir',
-      diameter_mm: 3600,
-      capacity_pct: Math.min(140, Math.round((48 + (currentLead / 180) * 45) * scenMultiplier)),
-      backflow_head_m: +(1.2 * scenMultiplier).toFixed(2),
-      status: activeScenarioId === 'S4' ? 'TIDE_LOCKED' : 'OPERATIONAL',
-      outfall: 'Worli Sea Face Coastal Gate',
-      coordinates_utm: [273100.0, 2102900.0],
-    },
-  ];
-
-  const vijayawadaPipelines: PipelineDetail[] = [
-    {
-      id: 'VC_0012',
-      name: 'Eluru Canal Embankment Trunk',
-      type: 'Reinforced Concrete Culvert',
-      diameter_mm: 2200,
-      capacity_pct: Math.min(160, Math.round((60 + (currentLead / 180) * 50) * scenMultiplier)),
-      backflow_head_m: +(1.8 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.85 ? 'SURCHARGING' : 'OPERATIONAL',
-      outfall: 'Ryves Canal Bypass',
-      coordinates_utm: [461150.0, 1824150.0],
-    },
-    {
-      id: 'VC_0045',
-      name: 'PNBS Terminal Outfall Drain',
-      type: 'Twin Arch Conduit',
-      diameter_mm: 1800,
-      capacity_pct: Math.min(150, Math.round((55 + (currentLead / 180) * 48) * scenMultiplier)),
-      backflow_head_m: +(1.5 * scenMultiplier).toFixed(2),
-      status: scenMultiplier >= 0.85 ? 'SURCHARGING' : 'OPERATIONAL',
-      outfall: 'Krishna River Central Sluice',
-      coordinates_utm: [462350.0, 1825150.0],
-    },
-  ];
-
-  const activePipelines = isMumbai ? mumbaiPipelines : vijayawadaPipelines;
-
-  // Road counts
+  // Road counts from ACTUAL sampled roadImpacts
   const impactValues = Object.values(roadImpacts);
-  const impassableCount = impactValues.filter((i) => i.classification === 'IMPASSABLE' || i.max_depth_m >= 0.3).length;
-  const cautionCount = impactValues.filter((i) => i.classification === 'CAUTION' || (i.max_depth_m >= 0.15 && i.max_depth_m < 0.3)).length;
+  const impassableCount = impactValues.filter((i) => !i.is_passable || i.classification === 'IMPASSABLE' || i.classification === 'HIGH_IMPACT').length;
+  const cautionCount = impactValues.filter((i) => i.is_passable !== false && (i.classification === 'CAUTION' || i.classification === 'LOW_IMPACT')).length;
   const safeCount = Math.max(0, impactValues.length - impassableCount - cautionCount);
 
-  // Derive blocked and impacted roads sorted by depth
   const roadMap = new Map(roads.map((r) => [r.road_id, r]));
-
-  const allImpactedRoads = Object.values(roadImpacts).map((imp) => {
+  const allImpactedRoads = impactValues.map((imp) => {
     const road = roadMap.get(imp.road_id);
-    const depth_cm = Math.round((imp.max_depth_m || 0) * 100);
-    let midCoord: [number, number] = [274500, 2108500];
+    const depth_cm = imp.max_depth_m != null ? Math.round(imp.max_depth_m * 100) : 0;
+    let midCoord: [number, number] = isMumbai ? [274500, 2108500] : [462400, 1825200];
     if (road && road.geometry && road.geometry.length > 0) {
-      const midIdx = Math.floor(road.geometry.length / 2);
-      midCoord = road.geometry[midIdx];
+      midCoord = road.geometry[Math.floor(road.geometry.length / 2)];
     }
     return {
       road_id: imp.road_id,
       name: road?.name || `Corridor ${imp.road_id}`,
-      road_class: road?.road_class || 'Arterial',
+      road_class: road?.road_class || 'Road',
       depth_cm,
-      classification: imp.classification || (depth_cm >= 30 ? 'IMPASSABLE' : depth_cm >= 15 ? 'CAUTION' : 'DRY'),
-      passability: imp.passability || (depth_cm >= 30 ? 'IMPASSABLE' : 'PASSABLE'),
-      effective_speed_kmh: imp.effective_speed_kmh ?? (depth_cm > 25 ? 0 : 35),
+      classification: imp.classification,
+      passability: imp.passability,
+      effective_speed_kmh: imp.effective_speed_kmh ?? 0,
       coord: midCoord,
     };
   });
-
   allImpactedRoads.sort((a, b) => b.depth_cm - a.depth_cm);
 
-  // Dynamic Realistic Road Corridors
-  const fallbackBlockedRoads = [
-    {
-      road_id: 'R_DADAR_01',
-      name: 'Dr. Babasaheb Ambedkar Road (Dadar TT)',
-      road_class: 'Primary Arterial',
-      depth_cm: Math.max(3, Math.round(52 * scenMultiplier)),
-      classification: 52 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 52 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 52 * scenMultiplier >= 30 ? 0 : 15,
-      coord: [275800.0, 2103900.0] as [number, number],
-    },
-    {
-      road_id: 'R_MILAN_02',
-      name: 'Milan Subway Underpass Connector',
-      road_class: 'Subway Underpass',
-      depth_cm: Math.max(4, Math.round(74 * scenMultiplier)),
-      classification: 74 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 74 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 0,
-      coord: [272600.0, 2110200.0] as [number, number],
-    },
-    {
-      road_id: 'R_ANDHERI_03',
-      name: 'Andheri Subway East-West Link',
-      road_class: 'Subway Underpass',
-      depth_cm: Math.max(4, Math.round(65 * scenMultiplier)),
-      classification: 65 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 65 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 0,
-      coord: [271800.0, 2114100.0] as [number, number],
-    },
-    {
-      road_id: 'R_GANDHI_04',
-      name: "Gandhi Market Kings Circle Arterial",
-      road_class: 'Primary Arterial',
-      depth_cm: Math.max(3, Math.round(48 * scenMultiplier)),
-      classification: 48 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 48 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 5,
-      coord: [276600.0, 2105100.0] as [number, number],
-    },
-    {
-      road_id: 'R_SION_05',
-      name: 'Sion Circle Flyover Slip Road',
-      road_class: 'Secondary Link',
-      depth_cm: Math.max(2, Math.round(36 * scenMultiplier)),
-      classification: 36 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 36 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 12,
-      coord: [276900.0, 2105700.0] as [number, number],
-    },
-    {
-      road_id: 'R_DHARAVI_06',
-      name: 'Dharavi 90ft Road & 60ft Road Junction',
-      road_class: 'Collector',
-      depth_cm: Math.max(2, Math.round(42 * scenMultiplier)),
-      classification: 42 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 42 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 10,
-      coord: [275100.0, 2106300.0] as [number, number],
-    },
-    {
-      road_id: 'R_KURLA_07',
-      name: 'LBS Marg (Kurla Kamani Junction)',
-      road_class: 'Major Arterial',
-      depth_cm: Math.max(2, Math.round(38 * scenMultiplier)),
-      classification: 38 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'CAUTION',
-      passability: 38 * scenMultiplier >= 30 ? 'IMPASSABLE' : 'PASSABLE',
-      effective_speed_kmh: 8,
-      coord: [278200.0, 2109400.0] as [number, number],
-    },
-  ];
+  const displayBlockedRoads = allImpactedRoads.filter((r) => r.depth_cm >= 5 || r.classification === 'UNKNOWN_HAZARD').slice(0, 10);
 
-  const displayBlockedRoads = allImpactedRoads.length > 0 && allImpactedRoads[0].depth_cm > 0
-    ? allImpactedRoads.slice(0, 10)
-    : fallbackBlockedRoads;
+  // Build dynamic Condition Hierarchy directly from real city road segments & impacts
+  const classGroups = new Map<string, { total: number; impassable: number; caution: number }>();
+  for (const r of roads) {
+    const hw = (r.road_class || 'other').toLowerCase();
+    const cat =
+      hw === 'motorway' || hw === 'trunk' ? 'Expressway / Trunk'
+      : hw === 'primary' ? 'Primary Arterials'
+      : hw === 'secondary' || hw === 'tertiary' ? 'Secondary / Collectors'
+      : 'Local / Residential';
+    const cur = classGroups.get(cat) || { total: 0, impassable: 0, caution: 0 };
+    cur.total += 1;
+    const imp = roadImpacts[r.road_id];
+    if (imp) {
+      if (!imp.is_passable || imp.classification === 'IMPASSABLE' || imp.classification === 'HIGH_IMPACT') cur.impassable += 1;
+      else if (imp.classification === 'CAUTION' || imp.classification === 'LOW_IMPACT') cur.caution += 1;
+    }
+    classGroups.set(cat, cur);
+  }
+  const conditionSummary = Array.from(classGroups.entries()).map(([category, g]) => ({
+    category,
+    total: g.total,
+    impassable: g.impassable,
+    caution: g.caution,
+    operable_pct: g.total > 0 ? Math.round(((g.total - g.impassable) / g.total) * 100) : 100,
+  }));
+  const totSegs = conditionSummary.reduce((acc, row) => acc + row.total, 0);
+  const totImpSegs = conditionSummary.reduce((acc, row) => acc + row.impassable, 0);
+  const overallOperablePct = totSegs > 0 ? Math.round(((totSegs - totImpSegs) / totSegs) * 100) : 100;
 
-  // Road Condition Hierarchy Summary (Dynamic by Scenario)
-  const conditionSummary = [
-    {
-      category: 'Expressway / Motorway',
-      total: 124,
-      impassable: Math.round(24 * (scenMultiplier >= 1.0 ? 1.0 : scenMultiplier * 0.4)),
-      caution: Math.round(32 * scenMultiplier),
-      operable_pct: Math.max(45, Math.round(100 - 35 * scenMultiplier)),
-    },
-    {
-      category: 'Primary Arterials',
-      total: 386,
-      impassable: Math.round(92 * scenMultiplier),
-      caution: Math.round(110 * scenMultiplier),
-      operable_pct: Math.max(38, Math.round(100 - 48 * scenMultiplier)),
-    },
-    {
-      category: 'Secondary / Collector Links',
-      total: 642,
-      impassable: Math.round(180 * scenMultiplier),
-      caution: Math.round(145 * scenMultiplier),
-      operable_pct: Math.max(28, Math.round(100 - 55 * scenMultiplier)),
-    },
-    {
-      category: 'Local / Residential Connectors',
-      total: 846,
-      impassable: Math.round(186 * scenMultiplier),
-      caution: Math.round(160 * scenMultiplier),
-      operable_pct: Math.max(22, Math.round(100 - 62 * scenMultiplier)),
-    },
-  ];
-
-  const overallOperablePct = Math.round(
-    conditionSummary.reduce((acc, row) => acc + (row.total - row.impassable), 0) /
-    conditionSummary.reduce((acc, row) => acc + row.total, 0) * 100
-  );
+  const activePipelines: PipelineDetail[] = [];
 
   // 1-Click Evacuation & Transit Presets
   const evacuationPresets = [
@@ -684,59 +432,113 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                       transition: 'all 0.1s ease',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong style={{ color: s.scenario_id === activeScenarioId ? '#38bdf8' : '#f1f5f9', fontSize: '11px' }}>
-                        {s.scenario_id}: {s.display_name}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                      <strong style={{ color: s.scenario_id === activeScenarioId ? '#38bdf8' : '#f1f5f9', fontSize: '10.5px' }}>
+                        {s.display_name || `${s.scenario_id}`}
                       </strong>
-                      <span style={{ fontSize: '9px', background: s.drainage_condition === 'BLOCKED' ? '#7f1d1d' : '#064e3b', color: s.drainage_condition === 'BLOCKED' ? '#fca5a5' : '#34d399', padding: '1px 5px', borderRadius: '3px', fontWeight: 700 }}>
-                        {s.rainfall_total_mm} mm
-                      </span>
+                      <div style={{ display: 'flex', gap: '3px', flexShrink: 0 }}>
+                        <span style={{
+                          fontSize: '8px',
+                          background: s.validation_status === 'INVALID' ? '#7f1d1d' : s.validation_status === 'VERIFIED' ? '#064e3b' : '#451a03',
+                          color: s.validation_status === 'INVALID' ? '#fca5a5' : s.validation_status === 'VERIFIED' ? '#34d399' : '#fbbf24',
+                          padding: '1px 4px',
+                          borderRadius: '3px',
+                          fontWeight: 800,
+                        }}>
+                          {s.validation_status || 'NEEDS REVIEW'}
+                        </span>
+                        <span style={{ fontSize: '8px', background: s.drainage_condition === 'BLOCKED' ? '#7f1d1d' : '#064e3b', color: s.drainage_condition === 'BLOCKED' ? '#fca5a5' : '#34d399', padding: '1px 4px', borderRadius: '3px', fontWeight: 700 }}>
+                          {s.rainfall_total_mm} mm
+                        </span>
+                      </div>
                     </div>
                     <div style={{ fontSize: '9px', color: '#94a3b8', marginTop: '2px' }}>
-                      Drainage: <span style={{ color: s.drainage_condition === 'BLOCKED' ? '#f87171' : '#34d399', fontWeight: 700 }}>{s.drainage_condition}</span> · Peak: {(s.peak_depth_m ?? 0.45).toFixed(2)}m
+                      Drainage: <span style={{ color: s.drainage_condition === 'BLOCKED' ? '#f87171' : '#34d399', fontWeight: 700 }}>{s.drainage_condition}</span>
+                      {' · '}Type: <span style={{ color: '#cbd5e1' }}>{s.classification || 'SYNTHETIC'}</span>
                     </div>
                   </div>
                 ))}
               </div>
+
+              {/* Structured 8-Part Scenario Specification & Assumptions for Selected Scenario */}
+              {(() => {
+                const activeScen = scenarios.find((s) => s.scenario_id === activeScenarioId);
+                if (!activeScen) return null;
+                return (
+                  <div style={{ marginTop: '8px', background: '#020617', border: '1px solid #1e293b', borderRadius: '6px', padding: '8px', fontSize: '9.5px', lineHeight: 1.45, color: '#cbd5e1' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                      <strong style={{ color: '#38bdf8' }}>{activeScen.title || activeScen.display_name}</strong>
+                    </div>
+                    {activeScen.background_context && (
+                      <div style={{ color: '#94a3b8', marginBottom: '4px' }}>{activeScen.background_context}</div>
+                    )}
+                    {activeScen.problem_situation && (
+                      <div style={{ marginBottom: '3px' }}>
+                        <strong style={{ color: '#e2e8f0' }}>Situation:</strong> {activeScen.problem_situation}
+                      </div>
+                    )}
+                    {activeScen.expected_outcome && (
+                      <div style={{ marginBottom: '3px' }}>
+                        <strong style={{ color: '#34d399' }}>Expected Outcome:</strong> {activeScen.expected_outcome}
+                      </div>
+                    )}
+                    {activeScen.explanation && (
+                      <div style={{ marginBottom: '4px' }}>
+                        <strong style={{ color: '#c084fc' }}>Why Correct:</strong> {activeScen.explanation}
+                      </div>
+                    )}
+                    {activeScen.constraints_and_assumptions && activeScen.constraints_and_assumptions.length > 0 && (
+                      <div style={{ borderTop: '1px solid #1e293b', paddingTop: '4px', marginTop: '4px', color: '#fbbf24' }}>
+                        <strong>Constraints &amp; Assumptions:</strong>
+                        <ul style={{ margin: '2px 0 0 14px', padding: 0 }}>
+                          {activeScen.constraints_and_assumptions.map((c, idx) => (
+                            <li key={idx}>{c}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
-            {/* Current Street Inundation Depth Summary */}
+            {/* Current Street Inundation Depth Summary (Zero Fake Fallbacks) */}
             <div style={{ background: '#0b1120', border: '1px solid #1e293b', borderRadius: '8px', padding: '12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                 <span style={{ fontSize: '11px', fontWeight: 800, color: '#f8fafc', textTransform: 'uppercase' }}>
                   📊 Street Inundation at T+{currentLead}m
                 </span>
-                <span style={{ fontSize: '9px', color: '#94a3b8' }}>Forward Lead Time</span>
+                <span style={{ fontSize: '9px', color: '#94a3b8' }}>Sampled on {impactValues.length} Roads</span>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px', marginBottom: '10px' }}>
                 <div style={{ background: '#1c1917', border: '1px solid #7f1d1d', borderRadius: '6px', padding: '8px 6px', textAlign: 'center' }}>
                   <div style={{ fontSize: '9px', color: '#f87171', fontWeight: 700 }}>SUBMERGED</div>
                   <div style={{ fontSize: '16px', fontWeight: 900, color: '#ef4444', marginTop: '2px' }}>
-                    {impassableCount || (activeScenarioId === 'S4' ? 482 : activeScenarioId === 'S3' ? 84 : activeScenarioId === 'S2' ? 12 : 0)}
+                    {impassableCount}
                   </div>
-                  <div style={{ fontSize: '8px', color: '#94a3b8' }}>&gt;30 cm (Blocked)</div>
+                  <div style={{ fontSize: '8px', color: '#94a3b8' }}>&gt;30 cm / D×V&gt;0.35</div>
                 </div>
 
                 <div style={{ background: '#1c1917', border: '1px solid #78350f', borderRadius: '6px', padding: '8px 6px', textAlign: 'center' }}>
                   <div style={{ fontSize: '9px', color: '#fbbf24', fontWeight: 700 }}>CAUTION</div>
                   <div style={{ fontSize: '16px', fontWeight: 900, color: '#f59e0b', marginTop: '2px' }}>
-                    {cautionCount || (activeScenarioId === 'S4' ? 318 : activeScenarioId === 'S3' ? 142 : activeScenarioId === 'S2' ? 36 : 6)}
+                    {cautionCount}
                   </div>
-                  <div style={{ fontSize: '8px', color: '#94a3b8' }}>15–30 cm (Slow)</div>
+                  <div style={{ fontSize: '8px', color: '#94a3b8' }}>5–30 cm (Slow)</div>
                 </div>
 
                 <div style={{ background: '#064e3b', border: '1px solid #047857', borderRadius: '6px', padding: '8px 6px', textAlign: 'center' }}>
                   <div style={{ fontSize: '9px', color: '#34d399', fontWeight: 700 }}>CLEAR / DRY</div>
                   <div style={{ fontSize: '16px', fontWeight: 900, color: '#10b981', marginTop: '2px' }}>
-                    {safeCount || (activeScenarioId === 'S4' ? 1198 : 1946)}
+                    {safeCount}
                   </div>
-                  <div style={{ fontSize: '8px', color: '#a7f3d0' }}>&lt;15 cm (Safe)</div>
+                  <div style={{ fontSize: '8px', color: '#a7f3d0' }}>&lt;=5 cm (Passable)</div>
                 </div>
               </div>
 
               <div style={{ fontSize: '10px', color: '#94a3b8', lineHeight: 1.4, background: '#020617', padding: '8px', borderRadius: '6px', border: '1px solid #1e293b' }}>
-                💡 <strong>Dynamic Hydrodynamic Model:</strong> Predicts exact water depth and surface flow across every street cell using coupled 1D SWMM sewer network hydraulics and 2D overland shallow-water physics.
+                💡 <strong>Audusse 2D SWE + Hydrology:</strong> Samples solved surface water depth and flow momentum directly along city OSM polylines under city-specific coastal or riverine boundary heads.
               </div>
             </div>
 

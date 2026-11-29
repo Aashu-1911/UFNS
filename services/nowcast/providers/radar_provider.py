@@ -151,22 +151,32 @@ class RadarRainfallProvider(RainfallProvider):
         return obs
 
     def prewarm_radar_buffer(self) -> RainfallObservation:
-        """Pre-warm radar observation buffer with an operational convective cell frame."""
+        """Pre-warm radar observation buffer with a CLEARLY TAGGED synthetic storm cell.
+
+        Never marks synthetic test patterns as SourceType.REAL or quality=VERIFIED.
+        """
         now = datetime.now(timezone.utc)
         h, w = self._grid_shape
         y, x = np.mgrid[0:h, 0:w]
-        # Convective storm core
         cx, cy = w * 0.45, h * 0.40
         dist_sq = ((x - cx) / (w * 0.25)) ** 2 + ((y - cy) / (h * 0.25)) ** 2
-        # 42 dBZ convective core (~28 mm/h under Marshall-Palmer)
         dbz = 42.0 * np.exp(-0.5 * dist_sq)
         dbz = np.clip(dbz, 0.0, 58.0).astype(np.float32)
-        return self.ingest_frame(
-            data=dbz,
-            product_type=RadarProductType.REFLECTIVITY_DBZ,
-            timestamp=now,
-            metadata={"source": "Live Doppler Radar Composite", "quality": "VERIFIED"}
-        )
+        orig_type = self._source_type
+        self._source_type = SourceType.SYNTHETIC
+        try:
+            obs = self.ingest_frame(
+                data=dbz,
+                product_type=RadarProductType.REFLECTIVITY_DBZ,
+                timestamp=now,
+                metadata={
+                    "source": "Synthetic Radar Test Prewarm (Not Live DWR)",
+                    "quality": "SYNTHETIC_PREWARM",
+                },
+            )
+        finally:
+            self._source_type = orig_type
+        return obs
 
     def fetch_latest(self) -> Optional[RainfallObservation]:
         if self._latest_time is None or self._latest_time not in self._observations:

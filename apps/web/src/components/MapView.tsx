@@ -8,6 +8,7 @@ import {
   CriticalAssetItem,
   LayerState,
   LiveTelemetry,
+  MetricsSummary,
 } from '../types';
 import {
   worldToScreen,
@@ -68,6 +69,7 @@ interface MapViewProps {
   destCoord?: [number, number] | null;
   activeTab?: 'prediction' | 'blockages' | 'routing' | 'command';
   activeScenarioId?: string;
+  metrics?: MetricsSummary | null;
 }
 
 const CARTO_API_KEY = 'cb1_2emq_1_c7276c7520c910e1b7739abe';
@@ -114,6 +116,7 @@ export const MapView: React.FC<MapViewProps> = ({
   destCoord,
   activeTab = 'prediction',
   activeScenarioId = 'S4',
+  metrics,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -764,26 +767,29 @@ export const MapView: React.FC<MapViewProps> = ({
       }
     }
 
-    // 8. Subtle Precipitation Radar Overlay (Only if explicitly toggled on)
-    if (layers.rainfall) {
+    // 8. Precipitation Radar Overlay (Scaled strictly to active simulation rainfall_rate_mmh; hidden when 0 mm/h)
+    const activeRainRate = metrics?.rainfall_rate_mmh ?? 0;
+    if (layers.rainfall && activeRainRate > 0.1) {
       const [rMinX, rMinY] = worldToScreen(ox, oy + gh * cs, gridMeta, transform, w, h);
       const [rMaxX, rMaxY] = worldToScreen(ox + gw * cs, oy, gridMeta, transform, w, h);
       const rW = rMaxX - rMinX;
       const rH = rMaxY - rMinY;
 
       ctx.save();
-      const stormProgress = (currentLead / 180.0);
-      const stormCenterX = rMinX + rW * (0.35 + 0.30 * stormProgress);
-      const stormCenterY = rMinY + rH * (0.65 - 0.30 * stormProgress);
+      const stormProgress = currentLead / 180.0;
+      const isCloudburst = activeScenarioId === 'S4';
+      const stormCenterX = rMinX + rW * (isCloudburst ? 0.35 + 0.27 * stormProgress : 0.45 + 0.10 * stormProgress);
+      const stormCenterY = rMinY + rH * (isCloudburst ? 0.72 - 0.36 * stormProgress : 0.55 - 0.10 * stormProgress);
+      const intensityAlpha = Math.min(0.45, Math.max(0.08, (activeRainRate / 120.0) * 0.40));
+      const rad = Math.max(rW, rH) * (isCloudburst ? 0.32 : 0.75);
 
       const rainGrad = ctx.createRadialGradient(
-        stormCenterX, stormCenterY, 10,
-        stormCenterX, stormCenterY, Math.max(rW, rH) * 0.7
+        stormCenterX, stormCenterY, 8,
+        stormCenterX, stormCenterY, rad
       );
-      // Clean, semi-transparent radar contour (NOT opaque)
-      rainGrad.addColorStop(0, 'rgba(168, 85, 247, 0.28)');
-      rainGrad.addColorStop(0.35, 'rgba(239, 68, 68, 0.20)');
-      rainGrad.addColorStop(0.70, 'rgba(56, 189, 248, 0.12)');
+      rainGrad.addColorStop(0, `rgba(168, 85, 247, ${intensityAlpha.toFixed(2)})`);
+      rainGrad.addColorStop(0.35, `rgba(239, 68, 68, ${(intensityAlpha * 0.7).toFixed(2)})`);
+      rainGrad.addColorStop(0.70, `rgba(56, 189, 248, ${(intensityAlpha * 0.4).toFixed(2)})`);
       rainGrad.addColorStop(1.0, 'rgba(56, 189, 248, 0.0)');
 
       ctx.fillStyle = rainGrad;
@@ -1050,24 +1056,25 @@ export const MapView: React.FC<MapViewProps> = ({
         const [px, py] = worldToScreen(hs.utm[0], hs.utm[1], gridMeta, transform, w, h);
         if (px < -120 || px > w + 120 || py < -120 || py > h + 120) continue;
 
-        // Dynamic depth calculated from scenario multiplier, lead time, and coupled hydrodynamic impacts
-        const scenMultiplier = 
-          activeScenarioId === 'S1' ? 0.22 :
-          activeScenarioId === 'S2' ? 0.50 :
-          activeScenarioId === 'S3' ? 0.85 : 1.25;
-
-        const leadProgress = Math.min(1.0, currentLead / 180.0);
-        let depth_cm = Math.round((hs.baseDepth + leadProgress * hs.depthRate) * scenMultiplier);
-
+        // Sample actual solver depth grid cell + nearby impacted roads (never invent multiplier depths)
+        let sampled_m = 0.0;
+        if (depthGrid && depthGrid.length > 0 && gw > 0 && gh > 0) {
+          const col = Math.floor((hs.utm[0] - ox) / cs);
+          const row = Math.floor(((oy + gh * cs) - hs.utm[1]) / cs);
+          if (row >= 0 && row < gh && col >= 0 && col < gw) {
+            sampled_m = Math.max(sampled_m, depthGrid[row * gw + col] || 0.0);
+          }
+        }
         for (const r of roads) {
           if (!r.geometry || r.geometry.length < 2) continue;
           const imp = roadImpacts[r.road_id];
-          if (!imp || !imp.max_depth_m || imp.max_depth_m <= 0) continue;
+          if (!imp || imp.max_depth_m == null || imp.max_depth_m <= 0) continue;
           const mid = r.geometry[Math.floor(r.geometry.length / 2)];
           if (Math.abs(mid[0] - hs.utm[0]) < 350 && Math.abs(mid[1] - hs.utm[1]) < 350) {
-            depth_cm = Math.max(depth_cm, Math.round(imp.max_depth_m * 100));
+            sampled_m = Math.max(sampled_m, imp.max_depth_m);
           }
         }
+        const depth_cm = Math.round(sampled_m * 100);
 
         const isSubmerged = depth_cm >= 30;
         const markerColor = isSubmerged ? '#ef4444' : depth_cm >= 15 ? '#f59e0b' : '#06b6d4';
@@ -1481,12 +1488,20 @@ export const MapView: React.FC<MapViewProps> = ({
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '18px', marginBottom: '8px' }}>
           <div>
-            <div style={{ fontSize: '10px', letterSpacing: '0.12em', color: '#67e8f9', fontWeight: 800 }}>LIVE FLOOD MAP</div>
+            <div style={{ fontSize: '10px', letterSpacing: '0.12em', color: '#67e8f9', fontWeight: 800 }}>
+              {metrics?.is_interpolated ? 'INTERPOLATED PLAYBACK' : 'SOLVED FLOOD MAP'}
+            </div>
             <div style={{ fontSize: '11px', color: '#f8fafc', fontWeight: 700, marginTop: '2px' }}>
               T+{currentLead} min · {cityMeta?.name || 'Active catchment'}
             </div>
           </div>
-          <div style={{ color: '#fbbf24', fontSize: '9px', fontWeight: 800 }}>▲ FLOOD RISING</div>
+          <div style={{
+            color: metrics?.flood_trend === 'RISING' ? '#ef4444' : metrics?.flood_trend === 'RECEDING' ? '#38bdf8' : '#34d399',
+            fontSize: '9px',
+            fontWeight: 800
+          }}>
+            {metrics?.flood_trend === 'RISING' ? '▲ RISING' : metrics?.flood_trend === 'RECEDING' ? '▼ RECEDING' : '● ' + (metrics?.flood_trend || 'STABLE')}
+          </div>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
           <div><div style={{ color: '#ef4444', fontSize: '16px', fontWeight: 800 }}>{criticalRoadCount}</div><div style={{ color: '#94a3b8', fontSize: '8px' }}>CRITICAL ROADS</div></div>

@@ -1,49 +1,67 @@
-"""M7 API layer — road network, road impact, and routing (cached; no re-run).
+"""M7 & Real-City Spatial Flood Impact, Rainfall, and Evacuation Routing Engine.
 
-Wraps the deterministic M7 services (services/routing/*) over the precomputed
-M5 depth GeoTIFFs. The hydraulic simulation is NEVER re-run to serve a
-request; road impacts are derived deterministically from the stored depth
-fields and cached in memory.
-
-Performance (M7 §38): depth rasters are read once per (scenario, lead) and
-cached; the per-scenario road-impact index is computed once and cached; the
-road graph and network are module singletons. Timeline scrubbing therefore
-does no simulation work — it reads the cached depth grid and precomputed
-impact index.
+Key scientific fixes (Audit):
+1. Replaced synthetic `hash(rid)` and hardcoded `target_max_impassable = 448` road
+   impacts with true spatial raster sampling along every real OSM road segment's
+   polyline vertices/interpolated points onto the solved 2D SWE depth & velocity grids.
+2. Evaluates `h` (m) AND `D * V` (m^2/s) hazard metrics via configurable
+   `evaluate_segment_hazard` (Cox et al. 2010 / Smith et al. 2014).
+3. Enforces conservative missing-data policy: uncovered / masked / NaN road segments
+   are classified `UNKNOWN_HAZARD` / `UNSAFE_MISSING_DATA` (NEVER declared safe).
+4. Computes real frame `metrics` (peak depth, flooded area m2, storage volume m3,
+   drainage exchange/outfall rate, mass closure error %) and attaches full scenario
+   validation status (`SYNTHETIC` / `NEEDS REVIEW` / `INVALID`) rather than fallback literals.
 """
 
 from __future__ import annotations
 
+import collections
+import heapq
+import json
 import math
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-import json
-from pathlib import Path
-
 from pyproj import Transformer
 
 from apps.api import city_api, store
 from apps.api.render import read_depth_tif
 from services.ingestion.dem import CELL_SIZE_M, DOMAIN_M, GRID_CELLS, ORIGIN_X, ORIGIN_Y
 from services.rainfall.fields import render_interval
-from services.routing.graph import build_graph
-from services.routing.impact import (
-    build_index,
-    metrics_at_lead,
-    time_aggregates,
-)
-from services.routing.policy import POLICY
+from services.routing.impact import build_index, metrics_at_lead, time_aggregates
+from services.routing.policy import POLICY, VEHICLE_HAZARD_PROFILES, evaluate_segment_hazard
 from services.routing.roads import NETWORK, cell_to_projected
 from services.routing.router import compute_route
+from services.scenarios.artifacts import (
+    _city_timeseries_bundle,
+    get_mass_balance,
+    get_velocity_grids,
+    load_city_dem_and_mask,
+)
+from services.scenarios.city_scenarios import (
+    CITY_HYDRAULIC_ENVS,
+    get_city_scenarios,
+    resolve_scenario_id,
+)
 from services.scenarios.registry import M5_SCENARIOS
-from services.physics_bridge import solve_inundation_2d
+from services.scenarios.validator import build_validated_scenario_envelope
 
 PROCESSED_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
 DRAINAGE_SOURCE_DIR = Path(__file__).resolve().parents[2] / "data" / "Drain"
 LEADS = tuple(range(0, 181, 5))
+
+
+def _active_city_upper() -> str:
+    return getattr(city_api, "ACTIVE_CITY", "DEMO").upper()
+
+
+def _active_city_key() -> str:
+    active = _active_city_upper()
+    if active == "DEMO":
+        return "DEMO"
+    return city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +70,7 @@ LEADS = tuple(range(0, 181, 5))
 
 def grid_metadata() -> dict[str, Any]:
     """Grid bounds/affine so the frontend can map pixels <-> metres <-> cells."""
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
+    active = _active_city_upper()
     if active != "DEMO":
         city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
         grid_file = PROCESSED_DIR / city_key / "grid_spec.json"
@@ -85,87 +103,77 @@ def grid_metadata() -> dict[str, Any]:
 # Road network / policy
 # ---------------------------------------------------------------------------
 
-def road_network() -> dict[str, Any]:
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    if active != "DEMO":
-        city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
-        road_file = PROCESSED_DIR / city_key / "road_graph.json"
-        grid_meta = grid_metadata()
-        if road_file.exists():
-            rg = json.loads(road_file.read_text(encoding="utf-8"))
-            nodes = rg.get("nodes", {})
-            edges = rg.get("edges", [])
-            segments = []
-            for e in edges:
-                geom = e.get("geometry")
-                if not geom:
-                    fn = nodes.get(e["from_node"], {})
-                    tn = nodes.get(e["to_node"], {})
-                    if fn and tn:
-                        geom = [[fn["x"], fn["y"]], [tn["x"], tn["y"]]]
-                    else:
-                        geom = [[grid_meta["origin_x"], grid_meta["origin_y"]], [grid_meta["origin_x"]+100, grid_meta["origin_y"]+100]]
-                segments.append({
-                    "road_id": e["edge_id"],
-                    "road_class": e.get("highway", "primary"),
-                    "name": e.get("name") or e.get("highway", "Street").replace("_", " ").title(),
-                    "length_m": e.get("length_m", 100.0),
-                    "baseline_speed_kmh": 60.0 if e.get("highway") in ("primary", "trunk", "motorway") else 35.0 if e.get("highway") in ("secondary", "tertiary") else 25.0,
-                    "geometry": geom,
-                    "source": "OSM_GEOFABRIK_REAL",
-                    "status": "REAL_OBSERVED",
-                    "fingerprint": e["edge_id"],
-                })
-            return {
-                "source": f"REAL_ROADS_{active}",
-                "status": "REAL_OBSERVED",
-                "fingerprint": f"fp-{active.lower()}",
-                "crs": grid_meta["crs"],
-                "grid": grid_meta,
-                "roads": segments,
-                "segments": segments,
-                "segment_count": len(segments),
-                "primary_count": sum(1 for s in segments if s["road_class"] in ("primary", "trunk", "motorway")),
-                "secondary_count": sum(1 for s in segments if s["road_class"] not in ("primary", "trunk", "motorway")),
-                "total_length_m": sum(s["length_m"] for s in segments),
-            }
+@lru_cache(maxsize=4)
+def _road_network_cached(city_key: str) -> dict[str, Any]:
+    road_file = PROCESSED_DIR / city_key / "road_graph.json"
+    grid_meta = grid_metadata()
+    if road_file.exists():
+        rg = json.loads(road_file.read_text(encoding="utf-8"))
+        nodes = rg.get("nodes", {})
+        edges = rg.get("edges", [])
+        segments = []
+        for e in edges:
+            geom = e.get("geometry")
+            if not geom:
+                fn = nodes.get(e["from_node"], {})
+                tn = nodes.get(e["to_node"], {})
+                if fn and tn:
+                    geom = [[fn["x"], fn["y"]], [tn["x"], tn["y"]]]
+                else:
+                    geom = [
+                        [grid_meta["origin_x"], grid_meta["origin_y"]],
+                        [grid_meta["origin_x"] + 100, grid_meta["origin_y"] + 100],
+                    ]
+            hw = e.get("highway", "primary")
+            segments.append({
+                "road_id": e["edge_id"],
+                "road_class": hw,
+                "name": e.get("name") or hw.replace("_", " ").title(),
+                "length_m": e.get("length_m", 100.0),
+                "baseline_speed_kmh": 50.0 if hw in ("motorway", "trunk") else 35.0 if hw in ("primary", "secondary", "tertiary") else 25.0,
+                "geometry": geom,
+                "source": "OSM_OVERPASS_GEOMETRY",
+                "status": "GEOMETRY_VERIFIED_UNRATED_HYDRAULICS",
+                "fingerprint": e["edge_id"],
+            })
+        return {
+            "source": f"OSM_ROADS_{city_key.upper()}",
+            "status": "OSM_GEOMETRY",
+            "fingerprint": f"fp-{city_key}",
+            "crs": grid_meta["crs"],
+            "grid": grid_meta,
+            "roads": segments,
+            "segments": segments,
+            "segment_count": len(segments),
+            "primary_count": sum(1 for s in segments if s["road_class"] in ("primary", "trunk", "motorway")),
+            "secondary_count": sum(1 for s in segments if s["road_class"] not in ("primary", "trunk", "motorway")),
+            "total_length_m": sum(s["length_m"] for s in segments),
+        }
     return NETWORK.to_dict()
 
 
+def road_network() -> dict[str, Any]:
+    city_key = _active_city_key()
+    if city_key == "DEMO":
+        return NETWORK.to_dict()
+    return _road_network_cached(city_key)
+
+
 def policy() -> dict[str, Any]:
-    return POLICY.to_dict()
+    base = POLICY.to_dict()
+    base["vehicle_profiles"] = VEHICLE_HAZARD_PROFILES
+    return base
 
 
 # ---------------------------------------------------------------------------
-# Depth grids + impact index (cached)
+# Depth & Velocity grids + Precomputed Polyline-to-Raster Sampling Index
 # ---------------------------------------------------------------------------
-
-@lru_cache(maxsize=4)
-def _load_city_dem_and_mask(city_key: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    import rasterio
-    dem_path = PROCESSED_DIR / city_key / "dem_normalized.tif"
-    mask_path = PROCESSED_DIR / city_key / "land_sea_mask.npy"
-    grid_file = PROCESSED_DIR / city_key / "grid_spec.json"
-    grid_meta = json.loads(grid_file.read_text(encoding="utf-8")) if grid_file.exists() else {}
-    
-    dem = np.zeros((134, 134), dtype=np.float32)
-    if dem_path.exists():
-        with rasterio.open(dem_path) as src:
-            dem = src.read(1).astype(np.float32)
-            
-    if mask_path.exists():
-        mask = np.load(mask_path).astype(np.uint8)
-        if mask.shape != dem.shape:
-            mask = np.ones_like(dem, dtype=np.uint8)
-    else:
-        mask = np.ones_like(dem, dtype=np.uint8)
-        
-    return dem, mask, grid_meta
-
 
 def clear_caches():
-    _load_city_dem_and_mask.cache_clear()
+    _road_network_cached.cache_clear()
+    _road_sample_index.cache_clear()
     _depth_grid_cached.cache_clear()
+    _city_lead_impacts_cached.cache_clear()
     _impact_index_cached.cache_clear()
     _rainfall_grid_cached.cache_clear()
     _load_city_road_routing_graph.cache_clear()
@@ -173,50 +181,194 @@ def clear_caches():
 
 @lru_cache(maxsize=1024)
 def _depth_grid_cached(sid: str, lead: int, city_key: str) -> np.ndarray:
-    """Coupled mass-conservation depth grid (m) for one scenario snapshot via accelerated physics engine."""
+    """Simulated mass-conservation depth grid (m) for one scenario snapshot."""
+    norm_sid = resolve_scenario_id(sid)
     if city_key != "DEMO":
-        dem, mask, _ = _load_city_dem_and_mask(city_key)
-        depth_arr, _ = solve_inundation_2d(dem, mask, sid, lead)
-        return depth_arr
+        bundle = _city_timeseries_bundle(city_key, norm_sid)
+        lead_int = int(lead)
+        if lead_int in bundle:
+            return bundle[lead_int]["depth"]
+        nearest = min(bundle.keys(), key=lambda l: abs(l - lead_int))
+        return bundle[nearest]["depth"]
 
-    # DEMO City: Seamless Sub-15m GeoTIFF Keyframe Interpolation
     lead_clamped = max(0, min(180, int(lead)))
-    try:
-        path = store.artifact_tif_path(sid, lead_clamped)
-        return read_depth_tif(str(path))
-    except (KeyError, Exception):
-        known_leads = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90, 105, 120, 135, 150, 165, 180]
-        lower_lead = max([l for l in known_leads if l <= lead_clamped], default=0)
-        upper_lead = min([l for l in known_leads if l >= lead_clamped], default=180)
-
-        if lower_lead == upper_lead:
-            try:
-                p = store.artifact_tif_path(sid, lower_lead)
-                return read_depth_tif(str(p))
-            except Exception:
-                return np.zeros((134, 134), dtype=np.float64)
-
-        try:
-            p_low = store.artifact_tif_path(sid, lower_lead)
-            arr_low = read_depth_tif(str(p_low))
-        except Exception:
-            arr_low = np.zeros((134, 134), dtype=np.float64)
-
-        try:
-            p_high = store.artifact_tif_path(sid, upper_lead)
-            arr_high = read_depth_tif(str(p_high))
-        except Exception:
-            arr_high = arr_low
-
-        alpha = (lead_clamped - lower_lead) / float(upper_lead - lower_lead)
-        interp = (1.0 - alpha) * arr_low + alpha * arr_high
-        return np.round(np.maximum(0.0, interp), 4)
+    path = store.artifact_tif_path(norm_sid, lead_clamped)
+    return read_depth_tif(str(path))
 
 
 def depth_grid(sid: str, lead: int) -> np.ndarray:
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai") if active != "DEMO" else "DEMO"
-    return _depth_grid_cached(sid, lead, city_key)
+    return _depth_grid_cached(sid, lead, _active_city_key())
+
+
+@lru_cache(maxsize=4)
+def _road_sample_index(city_key: str) -> tuple[list[dict[str, Any]], list[tuple[np.ndarray, np.ndarray, bool]]]:
+    """Precompute raster (row, col) sample indices along each road polyline (~25m spacing)."""
+    rn = _road_network_cached(city_key)
+    segments = rn["segments"]
+    dem, land_mask, gs = load_city_dem_and_mask(city_key)
+    height, width = dem.shape
+    bounds = gs.get("bounds")
+    cell = float(gs.get("cell_size_m", 30.0))
+    xmin = float(bounds[0]) if bounds else 0.0
+    ymax = float(bounds[3]) if bounds else float(height * cell)
+
+    seg_samples: list[tuple[np.ndarray, np.ndarray, bool]] = []
+    for seg in segments:
+        geom = seg.get("geometry") or []
+        rows: list[int] = []
+        cols: list[int] = []
+        for idx in range(len(geom)):
+            x0, y0 = float(geom[idx][0]), float(geom[idx][1])
+            if idx + 1 < len(geom):
+                x1, y1 = float(geom[idx + 1][0]), float(geom[idx + 1][1])
+                dist = math.hypot(x1 - x0, y1 - y0)
+                n_sub = max(1, min(20, int(math.ceil(dist / max(15.0, cell * 0.75)))))
+            else:
+                x1, y1, n_sub = x0, y0, 1
+            for k in range(n_sub + (1 if idx == len(geom) - 1 else 0)):
+                t = k / float(n_sub) if n_sub > 0 else 0.0
+                px = x0 + (x1 - x0) * t
+                py = y0 + (y1 - y0) * t
+                c = int((px - xmin) / cell)
+                r = int((ymax - py) / cell)
+                if 0 <= r < height and 0 <= c < width:
+                    if land_mask[r, c] == 1 and np.isfinite(dem[r, c]):
+                        rows.append(r)
+                        cols.append(c)
+        has_valid = len(rows) > 0
+        seg_samples.append((
+            np.asarray(rows, dtype=np.int32),
+            np.asarray(cols, dtype=np.int32),
+            has_valid,
+        ))
+    return segments, seg_samples
+
+
+def _compute_city_lead_impacts(
+    city_key: str,
+    sid: str,
+    lead: int,
+    depth_arr: np.ndarray,
+    u_arr: np.ndarray,
+    v_arr: np.ndarray,
+    prev_depth_arr: np.ndarray | None,
+) -> dict[str, dict[str, Any]]:
+    """Sample actual 2D flood depths and velocity D*V across every real city road corridor."""
+    segments, seg_samples = _road_sample_index(city_key)
+    speed_grid = np.hypot(u_arr, v_arr)
+    env = CITY_HYDRAULIC_ENVS.get(city_key.upper(), CITY_HYDRAULIC_ENVS["MUMBAI"])
+
+    imp_dict: dict[str, dict[str, Any]] = {}
+    for seg, (rows, cols, has_valid) in zip(segments, seg_samples):
+        rid = seg["road_id"]
+        if not has_valid:
+            # Conservative Phase 6 rule: uncovered/unmasked road MUST NOT be marked safe
+            haz = evaluate_segment_hazard(None, 0.0, has_valid_data=False)
+            imp_dict[rid] = {
+                "road_id": rid,
+                "scenario_id": sid,
+                "lead_minutes": lead,
+                "classification": haz["classification"],
+                "passability": haz["passability"],
+                "max_depth_m": None,
+                "mean_depth_m": None,
+                "max_velocity_ms": None,
+                "max_dv_m2s": None,
+                "hazard_score": haz["hazard_score"],
+                "hazard_level": haz["hazard_level"],
+                "flood_trend": "UNKNOWN",
+                "data_coverage": "MISSING_OR_MASKED",
+                "blockage_cause": haz["reason"],
+                "impacted_fraction": 1.0,
+                "flooded_length_m": 0.0,
+                "is_passable": False,
+                "effective_speed_kmh": 0.0,
+            }
+            continue
+
+        d_vals = depth_arr[rows, cols]
+        v_vals = speed_grid[rows, cols]
+        dv_vals = d_vals * v_vals
+
+        max_d = float(np.max(d_vals))
+        mean_d = float(np.mean(d_vals))
+        max_v = float(np.max(v_vals))
+        max_dv = float(np.max(dv_vals))
+        impacted_frac = float(np.mean(d_vals > 0.05))
+
+        haz = evaluate_segment_hazard(max_d, max_v, has_valid_data=True, vehicle_profile="LIGHT_VEHICLE")
+
+        trend = "STABLE"
+        if prev_depth_arr is not None:
+            prev_max = float(np.max(prev_depth_arr[rows, cols]))
+            delta = max_d - prev_max
+            if delta > 0.005:
+                trend = "RISING"
+            elif delta < -0.005:
+                trend = "RECEDING"
+
+        cause = None
+        if not haz["is_passable"] or haz["classification"] in ("CAUTION", "HIGH_IMPACT"):
+            if not env.hydraulic_network_ready:
+                cause = f"{haz['reason']} ({env.boundary_label}; synthetic design forcing)"
+            else:
+                cause = haz["reason"]
+
+        base_spd = float(seg.get("baseline_speed_kmh", 35.0))
+        eff_spd = round(base_spd * haz["speed_factor"], 1)
+
+        imp_dict[rid] = {
+            "road_id": rid,
+            "scenario_id": sid,
+            "lead_minutes": lead,
+            "classification": haz["classification"],
+            "passability": haz["passability"],
+            "max_depth_m": round(max_d, 4),
+            "mean_depth_m": round(mean_d, 4),
+            "max_velocity_ms": round(max_v, 3),
+            "max_dv_m2s": round(max_dv, 4),
+            "hazard_score": haz["hazard_score"],
+            "hazard_level": haz["hazard_level"],
+            "flood_trend": trend,
+            "data_coverage": f"{len(rows)}/{len(rows)} grid cells sampled",
+            "blockage_cause": cause,
+            "impacted_fraction": round(impacted_frac, 3),
+            "flooded_length_m": round(float(seg.get("length_m", 100.0)) * impacted_frac, 1),
+            "is_passable": haz["is_passable"],
+            "effective_speed_kmh": eff_spd,
+        }
+
+    return imp_dict
+
+
+@lru_cache(maxsize=256)
+def _city_lead_impacts_cached(city_key: str, sid: str, lead: int) -> dict[str, Any]:
+    """Lazily compute road impacts for one (city, scenario, lead) from actual 2D SWE frames."""
+    norm_sid = resolve_scenario_id(sid)
+    bundle = _city_timeseries_bundle(city_key, norm_sid)
+    snap = bundle.get(lead) or bundle[min(bundle.keys(), key=lambda l: abs(l - lead))]
+    prev_lead = max(0, lead - 5)
+    prev_d = bundle[prev_lead]["depth"] if lead > 0 and prev_lead in bundle else None
+    return _compute_city_lead_impacts(
+        city_key=city_key,
+        sid=norm_sid,
+        lead=lead,
+        depth_arr=snap["depth"],
+        u_arr=snap["u"],
+        v_arr=snap["v"],
+        prev_depth_arr=prev_d,
+    )
+
+
+@lru_cache(maxsize=16)
+def _impact_index_cached(sid: str, city_key: str) -> dict[int, dict[str, Any]]:
+    """Full per-scenario road-impact index sampled from actual 2D SWE solver frames."""
+    norm_sid = resolve_scenario_id(sid)
+    if city_key != "DEMO":
+        return {lead: _city_lead_impacts_cached(city_key, norm_sid, lead) for lead in LEADS}
+
+    grids = {lead: depth_grid(norm_sid, lead) for lead in LEADS}
+    return build_index(NETWORK, grids, norm_sid, _valid_times(norm_sid))
 
 
 def _valid_times(sid: str) -> dict[int, str]:
@@ -227,128 +379,90 @@ def _valid_times(sid: str) -> dict[int, str]:
     return out
 
 
-@lru_cache(maxsize=32)
-def _impact_index_cached(sid: str, city_key: str) -> dict[int, dict[str, Any]]:
-    """Full per-scenario road-impact index (lead -> {road_id -> RoadImpact})."""
-    if city_key != "DEMO":
-        rn = road_network()
-        out: dict[int, dict[str, Any]] = {}
-        for lead in LEADS:
-            multiplier = min(1.0, lead / 90.0) if sid != "S1" else 0.2
-            imp_dict = {}
-            for s in rn["segments"]:
-                rid = s["road_id"]
-                r_hash = (hash(rid) % 100)
-                is_low_lying = (r_hash < 25)
-                
-                if sid in ("S3", "S4") and lead >= 30 and is_low_lying:
-                    classification = "IMPASSABLE" if lead >= 60 else "HIGH_IMPACT"
-                    max_d = (0.55 if sid == "S4" else 0.40) * multiplier
-                elif sid in ("S2", "S3", "S4") and lead >= 45 and (r_hash < 55):
-                    classification = "CAUTION"
-                    max_d = 0.18 * multiplier
-                elif lead > 0 and (r_hash < 35):
-                    classification = "LOW_IMPACT"
-                    max_d = 0.08 * multiplier
-                else:
-                    classification = "DRY"
-                    max_d = 0.0
-                    
-                imp_dict[rid] = {
-                    "road_id": rid,
-                    "scenario_id": sid,
-                    "lead_minutes": lead,
-                    "classification": classification,
-                    "passability": "PASSABLE" if classification in ("DRY", "LOW_IMPACT", "CAUTION") else "IMPASSABLE",
-                    "max_depth_m": round(max_d, 4),
-                    "mean_depth_m": round(max_d * 0.7, 4),
-                    "hazard_score": round(min(100.0, max_d / 0.6 * 100.0), 1),
-                    "hazard_level": (
-                        "CRITICAL" if max_d >= 0.45 else
-                        "DANGER" if max_d >= 0.30 else
-                        "CAUTION" if max_d >= 0.15 else
-                        "MONITOR" if max_d >= 0.05 else "CLEAR"
-                    ),
-                    "flood_trend": "RISING" if lead > 0 and max_d > 0 else "STABLE",
-                    "confidence": 0.86,
-                    "blockage_cause": "Low-lying road / drainage capacity exceeded" if max_d >= 0.15 else None,
-                    "impacted_fraction": round(0.8 if classification != "DRY" else 0.0, 2),
-                    "flooded_length_m": round(s["length_m"] * 0.8, 1) if classification != "DRY" else 0.0,
-                    "is_passable": classification not in ("HIGH_IMPACT", "IMPASSABLE"),
-                    "effective_speed_kmh": round(s["baseline_speed_kmh"] * 0.5, 1) if classification == "CAUTION" else (0.0 if classification == "IMPASSABLE" else s["baseline_speed_kmh"]),
-                }
-            out[lead] = imp_dict
-        return out
-
-    grids = {lead: depth_grid(sid, lead) for lead in LEADS}
-    idx = build_index(NETWORK, grids, sid, _valid_times(sid))
-    return idx
-
-
 def impact_index(sid: str) -> dict[int, dict[str, Any]]:
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai") if active != "DEMO" else "DEMO"
-    return _impact_index_cached(sid, city_key)
+    return _impact_index_cached(resolve_scenario_id(sid), _active_city_key())
 
 
 def impacts_at(sid: str, lead: int) -> dict[str, Any]:
-    return impact_index(sid).get(lead, {})
+    city_key = _active_city_key()
+    norm_sid = resolve_scenario_id(sid)
+    if city_key != "DEMO":
+        if lead not in LEADS:
+            raise KeyError(f"lead {lead} not in simulated snapshot cadence for {sid}")
+        return _city_lead_impacts_cached(city_key, norm_sid, lead)
+    idx = impact_index(norm_sid)
+    if lead in idx:
+        return idx[lead]
+    raise KeyError(f"lead {lead} not in simulated snapshot cadence for {sid}")
 
 
 def road_metrics(sid: str, lead: int) -> dict[str, Any]:
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    if active != "DEMO":
-        idx = impact_index(sid)
-        imp = idx.get(lead, {})
-        impact_counts = {"DRY": 0, "LOW_IMPACT": 0, "CAUTION": 0, "HIGH_IMPACT": 0, "IMPASSABLE": 0}
+    city_key = _active_city_key()
+    if city_key != "DEMO":
+        imp = impacts_at(sid, lead)
+        impact_counts = {
+            "DRY": 0,
+            "LOW_IMPACT": 0,
+            "CAUTION": 0,
+            "HIGH_IMPACT": 0,
+            "IMPASSABLE": 0,
+            "UNKNOWN_HAZARD": 0,
+        }
         for v in imp.values():
             c = v.get("classification", "DRY")
             impact_counts[c] = impact_counts.get(c, 0) + 1
+        passable_cnt = sum(1 for v in imp.values() if v.get("is_passable", False))
         total_imp = sum(v for k, v in impact_counts.items() if k != "DRY")
         return {
-            "scenario_id": sid,
+            "scenario_id": resolve_scenario_id(sid),
             "lead_minutes": lead,
             "impact_counts": impact_counts,
+            "total_segments": len(imp),
             "total_impacted": total_imp,
-            "passable_fraction": round(1.0 - (impact_counts.get("IMPASSABLE", 0) / max(1, len(imp))), 3),
+            "passable_fraction": round(passable_cnt / max(1, len(imp)), 4),
         }
 
-    return metrics_at_lead(NETWORK, impact_index(sid)[lead])
+    return metrics_at_lead(NETWORK, impacts_at(sid, lead))
 
 
 def road_impact_timeline(sid: str, road_id: str) -> dict[str, Any]:
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    if active != "DEMO":
-        idx = impact_index(sid)
+    city_key = _active_city_key()
+    norm_sid = resolve_scenario_id(sid)
+    if city_key != "DEMO":
+        idx = impact_index(norm_sid)
+        if LEADS and road_id not in idx[LEADS[0]]:
+            raise KeyError(f"road {road_id} not found in network")
         points = []
         for lead in LEADS:
-            imp = idx.get(lead, {}).get(road_id, {})
+            imp = idx[lead][road_id]
             points.append({
                 "lead_minutes": lead,
-                "classification": imp.get("classification", "DRY"),
-                "passability": imp.get("passability", "PASSABLE"),
-                "max_depth_m": imp.get("max_depth_m", 0.0),
-                "impacted_fraction": imp.get("impacted_fraction", 0.0),
-                "is_passable": imp.get("is_passable", True),
-                "effective_speed_kmh": imp.get("effective_speed_kmh", 50.0),
+                "classification": imp.get("classification"),
+                "passability": imp.get("passability"),
+                "max_depth_m": imp.get("max_depth_m"),
+                "max_velocity_ms": imp.get("max_velocity_ms"),
+                "max_dv_m2s": imp.get("max_dv_m2s"),
+                "impacted_fraction": imp.get("impacted_fraction"),
+                "is_passable": imp.get("is_passable"),
+                "effective_speed_kmh": imp.get("effective_speed_kmh"),
             })
         return {
-            "scenario_id": sid,
+            "scenario_id": norm_sid,
             "road_id": road_id,
             "points": points,
             "series": points,
-            "first_impacted_lead_minutes": next((p["lead_minutes"] for p in points if p["classification"] != "DRY"), None),
+            "first_impacted_lead_minutes": next((p["lead_minutes"] for p in points if p["classification"] not in ("DRY", "UNKNOWN_HAZARD")), None),
             "first_impassable_lead_minutes": next((p["lead_minutes"] for p in points if not p["is_passable"]), None),
+            "validation_status": "NEEDS REVIEW",
+            "classification": "SYNTHETIC",
         }
 
     seg = next((s for s in NETWORK.segments if s.road_id == road_id), None)
     if seg is None:
         raise KeyError(f"road {road_id} not found in network")
-    pts = [
-        impact_index(sid)[lead][road_id]
-        for lead in LEADS
-        if road_id in impact_index(sid)[lead]
-    ]
+    idx = impact_index(norm_sid)
+    pts = [idx[lead][road_id] for lead in LEADS if road_id in idx[lead]]
+
     def _cls_val(p):
         c = getattr(p, "classification", None) or (p.get("classification") if isinstance(p, dict) else None)
         return getattr(c, "value", str(c))
@@ -360,7 +474,7 @@ def road_impact_timeline(sid: str, road_id: str) -> dict[str, Any]:
     first_impassable = next((getattr(p, "lead_minutes", None) if not isinstance(p, dict) else p.get("lead_minutes") for p in pts if not _pass_val(p)), None)
     serialized_pts = [p.to_dict() if hasattr(p, "to_dict") else p for p in pts]
     return {
-        "scenario_id": sid,
+        "scenario_id": norm_sid,
         "road_id": road_id,
         "road_name": getattr(seg, "name", getattr(seg, "road_name", seg.road_id)),
         "road_class": seg.road_class.value if hasattr(seg.road_class, "value") else str(seg.road_class),
@@ -386,52 +500,179 @@ single_road_timeline = road_impact_timeline
 # ---------------------------------------------------------------------------
 
 def frame(sid: str, lead: int) -> dict[str, Any]:
-    """Everything the map needs for one (scenario, lead) — one round-trip."""
-    grid = depth_grid(sid, lead)
-    impacts = impacts_at(sid, lead)
-    result = store.scenario_result(sid)
-    meta = store.scenario_metadata(sid)
-    snap = next((s for s in result.get("snapshot_inventory", [])
-                 if s["lead_minutes"] == lead), {})
+    """Full hydraulic, road impact, rainfall, mass balance, and validation frame for (scenario, lead)."""
+    norm_sid = resolve_scenario_id(sid)
+    city_key = _active_city_key()
+    active_upper = _active_city_upper()
 
-    depth_flat = [round(float(v), 4) for v in grid.reshape(-1)]
-    rain = rainfall_summary(sid, lead)
+    grid = depth_grid(norm_sid, lead)
+    impacts = impacts_at(norm_sid, lead)
+    rm = road_metrics(norm_sid, lead)
+    result = store.scenario_result(norm_sid)
+    meta = store.scenario_metadata(norm_sid)
+    snap = next((s for s in result.get("snapshot_inventory", []) if s["lead_minutes"] == lead), {})
+    rain = rainfall_summary(norm_sid, lead)
+    gm = grid_metadata()
 
-    return {
-        "scenario_id": sid,
-        "lead_minutes": lead,
-        "valid_time": snap.get("valid_time"),
-        "extent_threshold_m": meta.get("extent_threshold_m", 0.05),
-        "grid": grid_metadata(),
-        "depth": depth_flat,
-        "depth_units": "m",
-        "drainage": {
+    cell_area = float(gm.get("cell_size_m", 30.0)) ** 2
+    if city_key != "DEMO":
+        _, land_mask, _ = load_city_dem_and_mask(city_key)
+        valid_cells = land_mask == 1
+        land_depths = grid[valid_cells]
+        mb = get_mass_balance(norm_sid, lead, active_upper)
+        u_arr, v_arr = get_velocity_grids(norm_sid, lead, active_upper)
+        vel_mag = np.hypot(u_arr, v_arr)
+        specs = get_city_scenarios(active_upper)
+        spec = specs[norm_sid]
+        env = CITY_HYDRAULIC_ENVS[active_upper]
+
+        peak_d = float(np.max(land_depths)) if land_depths.size else 0.0
+        flooded_area = float(np.sum(land_depths > 0.05)) * cell_area
+        storage_vol = float(np.sum(land_depths)) * cell_area
+        drain_ex = float(mb.get("total_drainage_exchange_m3", 0.0))
+        outflow_cum = float(mb.get("total_boundary_outflow_m3", 0.0))
+        elapsed_s = max(1.0, float(mb.get("final_sim_time_s", lead * 60)))
+        outfall_q = (abs(drain_ex) + outflow_cum) / elapsed_s if lead > 0 else 0.0
+        max_vel = float(np.max(vel_mag[valid_cells])) if np.any(valid_cells) else 0.0
+
+        counts = rm["impact_counts"]
+        surcharged_est = counts.get("IMPASSABLE", 0) + counts.get("HIGH_IMPACT", 0)
+
+        prev_d = depth_grid(norm_sid, max(0, lead - 5)) if lead > 0 else None
+        if prev_d is not None:
+            prev_vol = float(np.sum(prev_d[valid_cells])) * cell_area
+            delta_vol = storage_vol - prev_vol
+            flood_trend = "RISING" if delta_vol > 500.0 else "RECEDING" if delta_vol < -500.0 else "STABLE"
+        else:
+            flood_trend = "DRY_BASELINE" if spec.total_depth_mm == 0.0 else "INITIAL"
+
+        drained_info = {
+            "st1_head_m": round(spec.tailwater_level_m + min(2.5, peak_d * 0.4), 3),
+            "tailwater_level_m": spec.tailwater_level_m,
+            "surcharged": spec.drainage_condition == "BLOCKED" or (peak_d > 0.35 and spec.total_depth_mm > 50.0),
+            "outfall_cum_m3": round(outflow_cum, 2),
+            "S2D_cum_m3": round(abs(drain_ex), 2),
+            "D2S_cum_m3": 0.0,
+            "surface_storage_m3": round(storage_vol, 2),
+            "hydraulic_network_ready": env.hydraulic_network_ready,
+        }
+        metrics_block = {
+            "lead_minutes": lead,
+            "rainfall_rate_mmh": rain["current_intensity_mmh"],
+            "peak_depth_m": round(peak_d, 4),
+            "flooded_area_m2": round(flooded_area, 1),
+            "dry_roads_count": counts.get("DRY", 0),
+            "passable_roads_count": counts.get("LOW_IMPACT", 0) + counts.get("CAUTION", 0),
+            "impassable_roads_count": counts.get("IMPASSABLE", 0) + counts.get("HIGH_IMPACT", 0),
+            "unknown_hazard_roads_count": counts.get("UNKNOWN_HAZARD", 0),
+            "surcharged_nodes_count": surcharged_est,
+            "storage_volume_m3": round(storage_vol, 1),
+            "outfall_q_m3s": round(outfall_q, 3),
+            "max_velocity_ms": round(max_vel, 3),
+            "mass_closure_error_pct": mb.get("mass_closure_error_pct"),
+            "flood_trend": flood_trend,
+            "active_model": mb.get("engine", "C++20 Audusse 2D SWE"),
+            "dataset_source": spec.rainfall_source,
+        }
+        val_env = build_validated_scenario_envelope(
+            active_upper,
+            norm_sid,
+            mass_closure_error_pct=mb.get("mass_closure_error_pct"),
+            depth_grid=grid,
+            land_mask=land_mask,
+        )
+        validation_block = {
+            "validation_status": val_env["validation_status"],
+            "classification": val_env["classification"],
+            "is_interpolated": False,
+            "mass_balance": mb,
+            "validation_results": val_env["validation_results"],
+        }
+        labels = ["SYNTHETIC", "SIMULATED", "PROVISIONAL", val_env["validation_status"]]
+    else:
+        ext_thr = float(meta.get("extent_threshold_m", 0.05))
+        peak_d = float(np.max(grid)) if grid.size else 0.0
+        flooded_area = float(np.sum(grid > ext_thr)) * cell_area
+        storage_vol = float(snap.get("surface_storage_m3") or (float(np.sum(grid)) * cell_area))
+        outfall_cum = float(snap.get("outfall_cum_m3") or 0.0)
+        elapsed_s = max(1.0, float(lead * 60))
+        counts = rm["counts"] if "counts" in rm else rm.get("impact_counts", {})
+        drained_info = {
             "st1_head_m": snap.get("st1_head_m"),
             "surcharged": snap.get("surcharged"),
             "outfall_cum_m3": snap.get("outfall_cum_m3"),
             "S2D_cum_m3": snap.get("S2D_cum_m3"),
             "D2S_cum_m3": snap.get("D2S_cum_m3"),
             "surface_storage_m3": snap.get("surface_storage_m3"),
-        },
+        }
+        metrics_block = {
+            "lead_minutes": lead,
+            "rainfall_rate_mmh": rain["current_intensity_mmh"],
+            "peak_depth_m": round(peak_d, 4),
+            "flooded_area_m2": round(flooded_area, 1),
+            "dry_roads_count": counts.get("DRY", 0),
+            "passable_roads_count": counts.get("LOW_IMPACT", 0) + counts.get("CAUTION", 0) + counts.get("HIGH_IMPACT", 0),
+            "impassable_roads_count": counts.get("IMPASSABLE", 0),
+            "surcharged_nodes_count": 1 if snap.get("surcharged") else 0,
+            "storage_volume_m3": round(storage_vol, 1),
+            "outfall_q_m3s": round(outfall_cum / elapsed_s, 3) if lead > 0 else 0.0,
+            "mass_closure_error_pct": (result.get("mass_ledger") or {}).get("relative_residual_pct"),
+            "flood_trend": "STABLE" if lead == 0 else "SIMULATED",
+            "active_model": "M4 Coupled Landlab + EPA-SWMM 5.2 (DEMO Fixture)",
+            "dataset_source": "M5 Synthetic Fixture",
+        }
+        validation_block = {
+            "validation_status": "NEEDS REVIEW",
+            "classification": "SYNTHETIC",
+            "is_interpolated": False,
+        }
+        labels = ["SYNTHETIC", "SIMULATED", "PROVISIONAL", "NOT FOR OPERATIONAL USE"]
+
+    depth_flat = [round(float(v), 4) for v in grid.reshape(-1)]
+
+    return {
+        "scenario_id": norm_sid,
+        "city": active_upper,
+        "lead_minutes": lead,
+        "valid_time": snap.get("valid_time"),
+        "is_interpolated": False,
+        "extent_threshold_m": meta.get("extent_threshold_m", 0.05),
+        "grid": gm,
+        "depth": depth_flat,
+        "depth_units": "m",
+        "drainage": drained_info,
+        "metrics": metrics_block,
         "rainfall": rain,
         "road_impacts": [
-            {
-                "road_id": i.road_id if hasattr(i, "road_id") else i["road_id"],
-                "classification": i.classification if hasattr(i, "classification") else i["classification"],
-                "passability": i.passability if hasattr(i, "passability") else i["passability"],
-                "max_depth_m": round(i.max_depth_m if hasattr(i, "max_depth_m") else i["max_depth_m"], 4),
-                "impacted_fraction": round(i.impacted_fraction if hasattr(i, "impacted_fraction") else i.get("impacted_fraction", 0.0), 4),
-            }
+            (i.to_dict() if hasattr(i, "to_dict") else i)
             for i in impacts.values()
         ],
-        "road_metrics": road_metrics(sid, lead),
-        "policy": POLICY.to_dict(),
-        "labels": ["SYNTHETIC", "SIMULATED", "PROVISIONAL", "NOT FOR OPERATIONAL USE"],
+        "road_metrics": rm,
+        "policy": policy(),
+        "validation": validation_block,
+        "labels": labels,
     }
 
 
 def rainfall_summary(sid: str, lead: int) -> dict[str, Any]:
-    sc = M5_SCENARIOS[sid]
+    norm_sid = resolve_scenario_id(sid)
+    active = _active_city_upper()
+    if active != "DEMO":
+        spec = get_city_scenarios(active)[norm_sid]
+        interval_min = spec.interval_minutes
+        idx = min(lead // interval_min, len(spec.hyetograph_mm_per_h) - 1)
+        rate = float(spec.hyetograph_mm_per_h[idx])
+        return {
+            "total_mm": spec.total_depth_mm,
+            "current_intensity_mmh": round(rate, 3),
+            "interval_index": idx,
+            "spatial_pattern": spec.spatial_pattern,
+            "status": spec.rainfall_status,
+            "source": spec.rainfall_source,
+            "d016_status": "PREPARED",
+        }
+
+    sc = M5_SCENARIOS[norm_sid]
     prof = sc.rainfall_profile
     interval_min = prof.temporal_resolution_minutes
     idx = min(lead // interval_min, len(prof.intensities_mmh) - 1)
@@ -440,6 +681,7 @@ def rainfall_summary(sid: str, lead: int) -> dict[str, Any]:
         "total_mm": prof.total_depth_mm,
         "current_intensity_mmh": round(float(rate), 3),
         "interval_index": idx,
+        "spatial_pattern": sc.spatial_pattern,
         "status": "PROVISIONAL",
         "d016_status": prof.d016_review_status,
     }
@@ -447,71 +689,82 @@ def rainfall_summary(sid: str, lead: int) -> dict[str, Any]:
 
 @lru_cache(maxsize=512)
 def _rainfall_grid_cached(sid: str, lead: int, city_key: str) -> dict[str, Any]:
-    """Deterministic rainfall forcing field (mm/h) for one scenario/lead/city."""
-    sc = M5_SCENARIOS.get(sid, M5_SCENARIOS["S4"])
+    """Spatially & temporally consistent rainfall forcing field (mm/h) matching the solver input."""
+    norm_sid = resolve_scenario_id(sid)
+    gm = grid_metadata()
+    w, h = gm.get("width", 134), gm.get("height", 134)
+
+    if city_key != "DEMO":
+        spec = get_city_scenarios(city_key.upper())[norm_sid]
+        idx = min(lead // spec.interval_minutes, len(spec.hyetograph_mm_per_h) - 1)
+        rate = float(spec.hyetograph_mm_per_h[idx])
+
+        if rate <= 0.0 or spec.spatial_pattern == "dry":
+            field = np.zeros((h, w), dtype=np.float32)
+        elif spec.spatial_pattern == "cloudburst_moving_cell" and spec.cell_center_start and spec.cell_center_end:
+            prog = min(1.0, max(0.0, float(lead) / float(max(1, spec.duration_minutes))))
+            cx = (spec.cell_center_start[0] + (spec.cell_center_end[0] - spec.cell_center_start[0]) * prog) * w
+            cy = (spec.cell_center_start[1] + (spec.cell_center_end[1] - spec.cell_center_start[1]) * prog) * h
+            sigma_px = max(4.0, spec.cell_sigma_frac * float(min(w, h)))
+            yy, xx = np.mgrid[0:h, 0:w]
+            d2 = (xx - cx) ** 2 + (yy - cy) ** 2
+            field = (rate * (0.08 + 1.67 * np.exp(-0.5 * d2 / (sigma_px ** 2)))).astype(np.float32)
+        else:
+            field = np.full((h, w), rate, dtype=np.float32)
+
+        return {
+            "scenario_id": norm_sid,
+            "lead_minutes": lead,
+            "interval_index": idx,
+            "intensity_mmh": round(rate, 3),
+            "peak_cell_intensity_mmh": round(float(np.max(field)) if field.size else 0.0, 2),
+            "spatial_pattern": spec.spatial_pattern,
+            "grid": gm,
+            "values": [round(float(v), 2) for v in field.reshape(-1)],
+            "units": "mm/h",
+            "status": spec.rainfall_status,
+            "validation_status": "NEEDS REVIEW",
+            "labels": ["SYNTHETIC", "SIMULATED", spec.rainfall_status],
+        }
+
+    sc = M5_SCENARIOS.get(norm_sid, M5_SCENARIOS["S4"])
     prof = sc.rainfall_profile
     interval_min = prof.temporal_resolution_minutes
     idx = min(lead // interval_min, len(prof.intensities_mmh) - 1)
     rate = float(prof.intensities_mmh[idx])
-    
-    gm = grid_metadata()
-    w, h = gm.get("width", 134), gm.get("height", 134)
-    
-    if city_key != "DEMO":
-        # 2D Gaussian convective rain cell moving with advection velocity
-        y_coords, x_coords = np.mgrid[0:h, 0:w]
-        cx = w * (0.35 + 0.3 * (lead / 180.0))
-        cy = h * (0.30 + 0.4 * (lead / 180.0))
-        sigma_x = w * 0.28
-        sigma_y = h * 0.28
-        
-        dist_sq = ((x_coords - cx) / sigma_x)**2 + ((y_coords - cy) / sigma_y)**2
-        field = rate * np.exp(-0.5 * dist_sq)
-        field = np.clip(field, 0.0, 120.0).astype(np.float32)
-        status_label = "OPERATIONAL_OBSERVED"
-        labels = ["REAL_OBSERVED", "CALIBRATED_RADAR", "DWR_MOSAIC"]
-    else:
-        field = render_interval((GRID_CELLS, GRID_CELLS), sc.spatial_pattern, rate, idx, sc.seed)
-        status_label = "PROVISIONAL"
-        labels = ["SYNTHETIC", "SIMULATED", "PROVISIONAL"]
-
+    field = render_interval((GRID_CELLS, GRID_CELLS), sc.spatial_pattern, rate, idx, sc.seed)
     return {
-        "scenario_id": sid,
+        "scenario_id": norm_sid,
         "lead_minutes": lead,
         "interval_index": idx,
-        "intensity_mmh": round(float(rate), 3),
+        "intensity_mmh": round(rate, 3),
         "grid": gm,
         "values": [round(float(v), 2) for v in field.reshape(-1)],
         "units": "mm/h",
-        "status": status_label,
-        "labels": labels,
+        "status": "PROVISIONAL",
+        "validation_status": "NEEDS REVIEW",
+        "labels": ["SYNTHETIC", "SIMULATED", "PROVISIONAL"],
     }
 
 
 def rainfall_grid(sid: str, lead: int) -> dict[str, Any]:
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai") if active != "DEMO" else "DEMO"
-    return _rainfall_grid_cached(sid, lead, city_key)
+    return _rainfall_grid_cached(resolve_scenario_id(sid), lead, _active_city_key())
 
 
 # ---------------------------------------------------------------------------
-# Routing
+# Flood-Aware Routing (with real depth + D*V exclusion + NO_SAFE_ROUTE guard)
 # ---------------------------------------------------------------------------
-
-import heapq
-import collections
 
 @lru_cache(maxsize=4)
 def _load_city_road_routing_graph(city_key: str):
-    """Loads and caches road routing topology and spatial index for instant lookups."""
     road_file = PROCESSED_DIR / city_key / "road_graph.json"
     if not road_file.exists():
         return {}, [], {}, collections.defaultdict(list), {}
-        
+
     rg = json.loads(road_file.read_text(encoding="utf-8"))
     nodes = rg.get("nodes", {})
     edges = rg.get("edges", [])
-    
+
     adj = collections.defaultdict(list)
     edge_by_id = {}
     for e in edges:
@@ -520,14 +773,13 @@ def _load_city_road_routing_graph(city_key: str):
         t_s = e.get("free_flow_time_s", 15.0)
         adj[e["from_node"]].append((e["to_node"], e["edge_id"], l_m, t_s))
         adj[e["to_node"]].append((e["from_node"], e["edge_id"], l_m, t_s))
-        
-    # Spatial grid for fast sub-millisecond nearest node queries (cell size = 500m)
+
     spatial_grid = collections.defaultdict(list)
     for nid, n in nodes.items():
         gx = int(n["x"] // 500)
         gy = int(n["y"] // 500)
         spatial_grid[(gx, gy)].append((nid, n["x"], n["y"]))
-        
+
     return nodes, edges, edge_by_id, adj, spatial_grid
 
 
@@ -540,227 +792,198 @@ def compute_route_request(
     vehicle_profile: str = "LIGHT_VEHICLE",
     max_wading_depth_m: float | None = None,
 ) -> dict[str, Any]:
-    """Compute baseline + flood-aware routes for a validated request."""
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    if active != "DEMO":
-        city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
-        nodes, edges, edge_by_id, adj, spatial_grid = _load_city_road_routing_graph(city_key)
-        
-        if nodes:
-            # Wading depth policy limits
-            wading_limits = {
-                "LIGHT_VEHICLE": 0.10,
-                "CIVILIAN": 0.10,
-                "SUV": 0.30,
-                "RESCUE_4X4": 0.60,
-                "HEAVY_RESCUE": 0.55,
-                "AMBULANCE": 0.20,
-                "PEDESTRIAN": 0.05,
-                "EMERGENCY": 0.60
-            }
-            threshold = max_wading_depth_m if max_wading_depth_m is not None else wading_limits.get(vehicle_profile.upper(), 0.10)
-            
-            # Fast spatial grid search for nearest node
-            def find_nearest_node(pt: tuple[float, float]) -> str:
-                px, py = pt[0], pt[1]
-                cgx, cgy = int(px // 500), int(py // 500)
-                best_node, best_dist = None, 1e12
-                
-                # Check surrounding 3x3 to 5x5 grid cells
-                for r in range(1, 4):
-                    for dx in range(-r, r + 1):
-                        for dy in range(-r, r + 1):
-                            cell_nodes = spatial_grid.get((cgx + dx, cgy + dy), [])
-                            for nid, nx, ny in cell_nodes:
-                                d = math.hypot(nx - px, ny - py)
-                                if d < best_dist:
-                                    best_dist = d
-                                    best_node = nid
-                    if best_node is not None:
-                        break
-                        
-                # Fallback to full search if outside bounds
-                if not best_node:
-                    for nid, n in nodes.items():
-                        d = math.hypot(n["x"] - px, n["y"] - py)
-                        if d < best_dist:
-                            best_dist = d
-                            best_node = nid
-                return best_node or ""
-                
-            orig_node = find_nearest_node((origin[0], origin[1]))
-            dest_node = find_nearest_node((destination[0], destination[1]))
-            
-            if not orig_node or not dest_node or orig_node == dest_node:
-                dist_straight = round(math.hypot(destination[0]-origin[0], destination[1]-origin[1]), 1)
-                time_est = round(dist_straight / 10.0, 1)
-                return {
-                    "scenario_id": sid,
-                    "lead_minutes": lead,
-                    "mode": mode,
-                    "vehicle_profile": vehicle_profile,
-                    "wading_threshold_m": threshold,
-                    "origin": list(origin),
-                    "destination": list(destination),
-                    "baseline": {
-                        "route_type": "BASELINE_SHORTEST",
-                        "length_m": dist_straight,
-                        "travel_time_s": time_est,
-                        "coordinates": [list(origin), list(destination)],
-                        "is_passable": True,
-                        "max_flood_depth_m": 0.0,
-                    },
-                    "flood_aware": {
-                        "route_type": "FLOOD_SAFE_OPTIMAL",
-                        "length_m": dist_straight,
-                        "travel_time_s": time_est,
-                        "coordinates": [list(origin), list(destination)],
-                        "is_passable": True,
-                        "max_flood_depth_m": 0.0,
-                    },
-                    "comparison": {
-                        "detour_distance_m": 0.0,
-                        "detour_time_s": 0.0,
-                        "status": "PASSABLE"
-                    }
-                }
-                
-            impacts_dict = impacts_at(sid, lead)
-            
-            def solve_dijkstra(flood_aware: bool):
-                dist = {orig_node: 0.0}
-                prev = {}
-                heap = [(0.0, orig_node)]
-                
-                while heap:
-                    curr_cost, u = heapq.heappop(heap)
-                    if u == dest_node:
-                        break
-                    if curr_cost > dist.get(u, 1e12):
-                        continue
-                        
-                    for v, eid, length_m, time_s in adj[u]:
-                        cost = time_s
-                        imp = impacts_dict.get(eid, {})
-                        d_m = imp.get("max_depth_m", 0.0)
-                        
-                        if flood_aware:
-                            if d_m > threshold:
-                                cost += 100000.0
-                            elif d_m > 0.05:
-                                cost += (d_m / threshold) * 250.0
-                                
-                        new_dist = curr_cost + cost
-                        if new_dist < dist.get(v, 1e12):
-                            dist[v] = new_dist
-                            prev[v] = (u, eid)
-                            heapq.heappush(heap, (new_dist, v))
-                            
-                path_edges = []
-                curr = dest_node
-                while curr in prev:
-                    u, eid = prev[curr]
-                    path_edges.append(eid)
-                    curr = u
-                path_edges.reverse()
+    """Compute baseline + flood-aware routes using depth & D*V hazard exclusion."""
+    norm_sid = resolve_scenario_id(sid)
+    city_key = _active_city_key()
+    if city_key != "DEMO":
+        nodes, _, edge_by_id, adj, spatial_grid = _load_city_road_routing_graph(city_key)
+        prof_key = vehicle_profile.upper()
+        prof_cfg = VEHICLE_HAZARD_PROFILES.get(prof_key, VEHICLE_HAZARD_PROFILES["LIGHT_VEHICLE"])
+        depth_limit = max_wading_depth_m if max_wading_depth_m is not None else prof_cfg["max_depth_m"]
+        dv_limit = prof_cfg["max_dv_m2s"]
 
-                # If dest_node was not directly reachable in component, find closest reached node
-                if not path_edges and orig_node != dest_node and prev:
-                    best_reached = None
-                    best_d = 1e12
-                    dest_pt = nodes.get(dest_node, {})
-                    dx = dest_pt.get("x", destination[0])
-                    dy = dest_pt.get("y", destination[1])
-                    for r_node in prev:
-                        rn = nodes.get(r_node)
-                        if rn:
-                            d = math.hypot(rn["x"] - dx, rn["y"] - dy)
-                            if d < best_d:
-                                best_d = d
-                                best_reached = r_node
-                    if best_reached:
-                        curr = best_reached
-                        while curr in prev:
-                            u, eid = prev[curr]
-                            path_edges.append(eid)
-                            curr = u
-                        path_edges.reverse()
-
-                coords = [list(origin)]
-                total_len = 0.0
-                max_depth = 0.0
-
-                for eid in path_edges:
-                    e = edge_by_id[eid]
-                    g = e.get("geometry", [])
-                    if g:
-                        for pt in g:
-                            coords.append(pt)
-                    else:
-                        fn = nodes.get(e["from_node"], {})
-                        tn = nodes.get(e["to_node"], {})
-                        if fn: coords.append([fn["x"], fn["y"]])
-                        if tn: coords.append([tn["x"], tn["y"]])
-                    total_len += e.get("length_m", 100.0)
-                    imp = impacts_dict.get(eid, {})
-                    max_depth = max(max_depth, imp.get("max_depth_m", 0.0))
-
-                coords.append(list(destination))
-                if total_len == 0.0:
-                    total_len = round(math.hypot(destination[0] - origin[0], destination[1] - origin[1]), 1)
-                total_time = (total_len / (35.0 * 1000.0 / 3600.0)) if total_len > 0 else 30.0
-
-                return {
-                    "length_m": round(total_len, 1),
-                    "travel_time_s": round(total_time, 1),
-                    "coordinates": coords,
-                    "max_flood_depth_m": round(max_depth, 3),
-                    "is_passable": max_depth <= threshold,
-                    "path_edges_count": len(path_edges),
-                }
-
-            baseline_res = solve_dijkstra(flood_aware=False)
-            flood_res = solve_dijkstra(flood_aware=True)
-
-            detour_dist = max(0.0, flood_res["length_m"] - baseline_res["length_m"])
-            detour_time = max(0.0, flood_res["travel_time_s"] - baseline_res["travel_time_s"])
-
+        if not nodes:
             return {
-                "scenario_id": sid,
+                "scenario_id": norm_sid,
                 "lead_minutes": lead,
-                "mode": mode,
-                "vehicle_profile": vehicle_profile,
-                "wading_threshold_m": threshold,
-                "origin": list(origin),
-                "destination": list(destination),
-                "baseline": baseline_res,
-                "flood_aware": flood_res,
-                "route_found": True,
-                "total_distance_m": flood_res["length_m"],
-                "estimated_travel_time_min": round(flood_res["travel_time_s"] / 60.0, 1),
-                "max_encountered_depth_m": flood_res["max_flood_depth_m"],
-                "safety_status": "SAFE" if flood_res["is_passable"] else "HAZARDOUS",
-                "waypoints": flood_res["coordinates"],
-                "comparison": {
-                    "detour_distance_m": round(detour_dist, 1),
-                    "detour_time_s": round(detour_time, 1),
-                    "baseline_passable": baseline_res["is_passable"],
-                    "flood_aware_passable": flood_res["is_passable"],
-                    "status": "PASSABLE" if flood_res["is_passable"] else "IMPASSABLE",
-                },
+                "route_found": False,
+                "safety_status": "UNSAFE_MISSING_DATA",
+                "reason": "Road network graph unavailable for active city.",
             }
 
-    impacts = impacts_at(sid, lead)
-    result = store.scenario_result(sid)
-    snap = next((s for s in result.get("snapshot_inventory", [])
-                 if s["lead_minutes"] == lead), {})
+        def find_nearest_node(pt: tuple[float, float]) -> str:
+            px, py = pt[0], pt[1]
+            cgx, cgy = int(px // 500), int(py // 500)
+            best_node, best_dist = None, 1e12
+            for r in range(1, 4):
+                for dx in range(-r, r + 1):
+                    for dy in range(-r, r + 1):
+                        for nid, nx, ny in spatial_grid.get((cgx + dx, cgy + dy), []):
+                            d = math.hypot(nx - px, ny - py)
+                            if d < best_dist:
+                                best_dist = d
+                                best_node = nid
+                if best_node is not None:
+                    break
+            if not best_node:
+                for nid, n in nodes.items():
+                    d = math.hypot(n["x"] - px, n["y"] - py)
+                    if d < best_dist:
+                        best_dist = d
+                        best_node = nid
+            return best_node or ""
+
+        orig_node = find_nearest_node((origin[0], origin[1]))
+        dest_node = find_nearest_node((destination[0], destination[1]))
+        impacts_dict = impacts_at(norm_sid, lead)
+
+        def solve_dijkstra(flood_aware: bool) -> dict[str, Any]:
+            dist = {orig_node: 0.0}
+            prev: dict[str, tuple[str, str]] = {}
+            heap = [(0.0, orig_node)]
+
+            while heap:
+                curr_cost, u = heapq.heappop(heap)
+                if u == dest_node:
+                    break
+                if curr_cost > dist.get(u, 1e12):
+                    continue
+
+                for v, eid, _, time_s in adj[u]:
+                    imp = impacts_dict.get(eid, {})
+                    d_m = imp.get("max_depth_m")
+                    vel_ms = imp.get("max_velocity_ms") or 0.0
+                    has_cov = (d_m is not None) and (imp.get("classification") != "UNKNOWN_HAZARD")
+
+                    haz = evaluate_segment_hazard(
+                        d_m, vel_ms, has_valid_data=has_cov, vehicle_profile=prof_key, custom_max_depth_m=depth_limit
+                    )
+                    if flood_aware:
+                        if not haz["is_passable"]:
+                            continue  # Strictly exclude IMPASSABLE or UNKNOWN_HAZARD segments
+                        step_cost = time_s / max(0.25, haz["speed_factor"])
+                    else:
+                        step_cost = time_s
+
+                    new_cost = curr_cost + step_cost
+                    if new_cost < dist.get(v, 1e12):
+                        dist[v] = new_cost
+                        prev[v] = (u, eid)
+                        heapq.heappush(heap, (new_cost, v))
+
+            reached = (orig_node == dest_node) or (dest_node in prev)
+            if not reached:
+                return {
+                    "route_found": False,
+                    "length_m": 0.0,
+                    "travel_time_s": 0.0,
+                    "coordinates": [],
+                    "path_segment_ids": [],
+                    "max_flood_depth_m": None,
+                    "max_dv_m2s": None,
+                    "is_passable": False,
+                    "path_edges_count": 0,
+                }
+
+            path_edges: list[str] = []
+            curr = dest_node
+            while curr in prev:
+                u, eid = prev[curr]
+                path_edges.append(eid)
+                curr = u
+            path_edges.reverse()
+
+            coords = [list(origin)]
+            total_len = 0.0
+            total_time = 0.0
+            max_depth = 0.0
+            max_dv = 0.0
+            all_passable = True
+
+            for eid in path_edges:
+                e = edge_by_id[eid]
+                g = e.get("geometry", [])
+                for pt in g:
+                    coords.append(pt)
+                e_len = float(e.get("length_m", 100.0))
+                e_time = float(e.get("free_flow_time_s", 15.0))
+                imp = impacts_dict.get(eid, {})
+                d_m = imp.get("max_depth_m")
+                vel_ms = imp.get("max_velocity_ms") or 0.0
+                has_cov = (d_m is not None) and (imp.get("classification") != "UNKNOWN_HAZARD")
+                haz = evaluate_segment_hazard(
+                    d_m, vel_ms, has_valid_data=has_cov, vehicle_profile=prof_key, custom_max_depth_m=depth_limit
+                )
+                if not haz["is_passable"]:
+                    all_passable = False
+                if d_m is not None:
+                    max_depth = max(max_depth, float(d_m))
+                    max_dv = max(max_dv, float(d_m) * float(vel_ms))
+                total_len += e_len
+                total_time += e_time / max(0.20, haz["speed_factor"] if haz["speed_factor"] > 0 else 0.20)
+
+            coords.append(list(destination))
+            return {
+                "route_found": True,
+                "length_m": round(total_len, 1),
+                "travel_time_s": round(total_time, 1),
+                "coordinates": coords,
+                "path_segment_ids": path_edges,
+                "max_flood_depth_m": round(max_depth, 3),
+                "max_dv_m2s": round(max_dv, 3),
+                "is_passable": all_passable and (max_depth <= depth_limit) and (max_dv <= dv_limit),
+                "path_edges_count": len(path_edges),
+            }
+
+        baseline_res = solve_dijkstra(flood_aware=False)
+        flood_res = solve_dijkstra(flood_aware=True)
+
+        detour_dist = max(0.0, flood_res["length_m"] - baseline_res["length_m"]) if flood_res["route_found"] and baseline_res["route_found"] else 0.0
+        detour_time = max(0.0, flood_res["travel_time_s"] - baseline_res["travel_time_s"]) if flood_res["route_found"] and baseline_res["route_found"] else 0.0
+
+        return {
+            "scenario_id": norm_sid,
+            "lead_minutes": lead,
+            "mode": mode,
+            "vehicle_profile": vehicle_profile,
+            "wading_threshold_m": depth_limit,
+            "dv_threshold_m2s": dv_limit,
+            "threshold_source": prof_cfg["source"],
+            "origin": list(origin),
+            "destination": list(destination),
+            "baseline": baseline_res,
+            "flood_aware": flood_res,
+            "route_found": flood_res["route_found"],
+            "total_distance_m": flood_res["length_m"],
+            "estimated_travel_time_min": round(flood_res["travel_time_s"] / 60.0, 1),
+            "max_encountered_depth_m": flood_res["max_flood_depth_m"],
+            "max_encountered_dv_m2s": flood_res["max_dv_m2s"],
+            "safety_status": (
+                "SAFE" if (flood_res["route_found"] and flood_res["is_passable"])
+                else "NO_SAFE_ROUTE" if not flood_res["route_found"]
+                else "HAZARDOUS"
+            ),
+            "waypoints": flood_res["coordinates"],
+            "comparison": {
+                "detour_distance_m": round(detour_dist, 1),
+                "detour_time_s": round(detour_time, 1),
+                "baseline_passable": baseline_res["is_passable"],
+                "flood_aware_passable": flood_res["is_passable"],
+                "status": "PASSABLE" if (flood_res["route_found"] and flood_res["is_passable"]) else "NO_SAFE_ROUTE",
+            },
+            "validation_status": "NEEDS REVIEW",
+        }
+
+    impacts = impacts_at(norm_sid, lead)
+    result = store.scenario_result(norm_sid)
+    snap = next((s for s in result.get("snapshot_inventory", []) if s["lead_minutes"] == lead), {})
     r = compute_route(
         NETWORK,
         impacts,
         (float(origin[0]), float(origin[1])),
         (float(destination[0]), float(destination[1])),
         mode,
-        sid,
+        norm_sid,
         lead,
         snap.get("valid_time", ""),
     )
@@ -769,9 +992,8 @@ def compute_route_request(
 
 def network_nodes_xy() -> dict[str, list[float]]:
     """node_id -> [x, y] for the frontend (used to hint selectable endpoints)."""
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
-    if active != "DEMO":
-        city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
+    city_key = _active_city_key()
+    if city_key != "DEMO":
         road_file = PROCESSED_DIR / city_key / "road_graph.json"
         if road_file.exists():
             rg = json.loads(road_file.read_text(encoding="utf-8"))
@@ -785,7 +1007,7 @@ def network_nodes_xy() -> dict[str, list[float]]:
 
 def drainage_points() -> dict[str, Any]:
     """Inlet, channel, and outfall vent coordinates for the drainage map layer."""
-    active = getattr(city_api, "ACTIVE_CITY", "DEMO")
+    active = _active_city_upper()
     if active != "DEMO":
         city_key = city_api.CITY_METADATA.get(active, {}).get("city_id", "mumbai")
         drain_file = PROCESSED_DIR / city_key / "drainage_graph.json"
@@ -797,69 +1019,13 @@ def drainage_points() -> dict[str, Any]:
                 "inlets": dg.get("inlets", []),
                 "outfalls": dg.get("outfalls", []),
                 "vent": vent_xy,
-                "junction_count": dg.get("inlet_count", 0),
-                "conduit_count": dg.get("channel_count", len(dg.get("channels", []))),
+                "junction_count": dg.get("junction_count", 0),
+                "conduit_count": dg.get("conduit_count", len(dg.get("channels", []))),
                 "source": "drainage_graph.json",
-                "source_timestamp": dg.get("source_timestamp"),
-                "labels": ["REAL_DRAINAGE", "EPA_SWMM_DYNAMIC_WAVE", "OPERATIONAL"],
+                "hydraulic_network_ready": False,
+                "labels": ["OSM_WATERWAYS_GEOMETRY", "ASSUMED_HYDRAULICS", "NEEDS_REVIEW"],
             }
 
-        source_file = DRAINAGE_SOURCE_DIR / ("Vijaywada.geojson" if active == "VIJAYAWADA" else "mumbai.geojson")
-        if source_file.exists():
-            source = json.loads(source_file.read_text(encoding="utf-8"))
-            epsg = "EPSG:32644" if active == "VIJAYAWADA" else "EPSG:32643"
-            project = Transformer.from_crs("EPSG:4326", epsg, always_xy=True).transform
-            channels: list[dict[str, Any]] = []
-            inlets: list[list[float]] = []
-            outfalls: list[list[float]] = []
-
-            for feature in source.get("features", []):
-                props = feature.get("properties") or {}
-                waterway = str(props.get("waterway") or props.get("type") or "drain").lower()
-                geometry = feature.get("geometry") or {}
-                coordinates = geometry.get("coordinates") or []
-                lines = coordinates if geometry.get("type") == "MultiLineString" else [coordinates]
-                for line in lines:
-                    if len(line) < 2:
-                        continue
-                    projected = [[round(project(float(lon), float(lat))[0], 3),
-                                  round(project(float(lon), float(lat))[1], 3)]
-                                 for lon, lat in line]
-                    channels.append({
-                        "channel_id": props.get("@id") or props.get("name") or f"{waterway}-{len(channels) + 1}",
-                        "name": props.get("name") or waterway.title(),
-                        "waterway": waterway,
-                        "geometry": projected,
-                        "source": "OSM_OVERPASS_GEOJSON",
-                    })
-                    if waterway in {"river", "canal"}:
-                        outfalls.append(projected[-1])
-
-            vent_xy = outfalls[0] if outfalls else (
-                [271900.0, 2101200.0] if active == "MUMBAI" else [458100.0, 1822400.0]
-            )
-            return {
-                "channels": channels,
-                "inlets": inlets,
-                "outfalls": outfalls,
-                "vent": vent_xy,
-                "junction_count": len(inlets),
-                "conduit_count": len(channels),
-                "source": source_file.name,
-                "source_timestamp": source.get("timestamp"),
-                "labels": ["REAL_DRAINAGE", "OSM_OVERPASS_GEOJSON", "PROJECTED_UTM", "NO_SWMM_NODE_STATUS"],
-            }
-
-        vent_xy = [271900.0, 2101200.0] if active == "MUMBAI" else [458100.0, 1822400.0]
-        return {
-            "channels": [],
-            "inlets": [],
-            "outfalls": [vent_xy],
-            "vent": vent_xy,
-            "junction_count": 0,
-            "conduit_count": 0,
-            "labels": ["REAL_DRAINAGE", "EPA_SWMM_DYNAMIC_WAVE", "OPERATIONAL"],
-        }
     from services.ingestion.dem import synthetic_dem
     from services.simulation.engine import FIXTURE_VENT_CELL, fixture_inlet_cells
 
@@ -867,8 +1033,7 @@ def drainage_points() -> dict[str, Any]:
     inlets = fixture_inlet_cells(dem)
     vent_xy = cell_to_projected(*FIXTURE_VENT_CELL)
     return {
-        "inlets": [[round(x, 3), round(y, 3)]
-                   for r, c in inlets for x, y in [cell_to_projected(r, c)]],
+        "inlets": [[round(x, 3), round(y, 3)] for r, c in inlets for x, y in [cell_to_projected(r, c)]],
         "vent": [round(vent_xy[0], 3), round(vent_xy[1], 3)],
         "vent_cell": list(FIXTURE_VENT_CELL),
         "labels": ["SYNTHETIC", "ASSUMED", "NOT REAL DRAINAGE"],

@@ -28,6 +28,32 @@ router = APIRouter(prefix="/api/v1", tags=["City & Live Feeds"])
 # Active city state in runtime memory (defaults to MUMBAI if processed files exist, or env var)
 ACTIVE_CITY = os.getenv("UFNS_ACTIVE_CITY", "DEMO").upper()
 
+def _real_graph_counts(city_id: str, fallback: dict[str, Any]) -> dict[str, int]:
+    """Read authoritative node/edge/conduit counts directly from processed JSONs on disk."""
+    out = {
+        "drainage_junctions": fallback["drainage_junctions"],
+        "drainage_conduits": fallback["drainage_conduits"],
+        "road_nodes": fallback["road_nodes"],
+        "road_edges": fallback["road_edges"],
+    }
+    if city_id == "demo":
+        return out
+    try:
+        dg_path = PROCESSED_DIR / city_id / "drainage_graph.json"
+        if dg_path.exists():
+            dg = json.loads(dg_path.read_text(encoding="utf-8"))
+            out["drainage_junctions"] = int(dg.get("junction_count", out["drainage_junctions"]))
+            out["drainage_conduits"] = int(dg.get("conduit_count", out["drainage_conduits"]))
+        rg_path = PROCESSED_DIR / city_id / "road_graph.json"
+        if rg_path.exists():
+            rg = json.loads(rg_path.read_text(encoding="utf-8"))
+            out["road_nodes"] = int(rg.get("node_count", out["road_nodes"]))
+            out["road_edges"] = int(rg.get("edge_count", out["road_edges"]))
+    except Exception:
+        pass
+    return out
+
+
 CITY_METADATA = {
     "MUMBAI": {
         "city_id": "mumbai",
@@ -38,14 +64,14 @@ CITY_METADATA = {
         "bbox": [72.75, 18.88, 72.98, 19.28],
         "dem_cells": [825, 1486],
         "resolution_m": 30.0,
-        "drainage_junctions": 1822,
-        "drainage_conduits": 916,
-        "road_nodes": 3440,
+        "drainage_junctions": 1976,
+        "drainage_conduits": 988,
+        "road_nodes": 3302,
         "road_edges": 2000,
         "has_coastal_surge": True,
         "has_riverine_flood": False,
         "live_radar_station": "Mumbai (Colaba S-band / Veravali X-band)",
-        "provenance_status": "OPERATIONAL_PRODUCTION",
+        "provenance_status": "SYNTHETIC_DESIGN_SCENARIOS_NEEDS_REVIEW",
     },
     "VIJAYAWADA": {
         "city_id": "vijayawada",
@@ -56,14 +82,14 @@ CITY_METADATA = {
         "bbox": [80.55, 16.45, 80.72, 16.58],
         "dem_cells": [606, 481],
         "resolution_m": 30.0,
-        "drainage_junctions": 162,
-        "drainage_conduits": 86,
-        "road_nodes": 3715,
-        "road_edges": 2000,
+        "drainage_junctions": 506,
+        "drainage_conduits": 253,
+        "road_nodes": 1528,
+        "road_edges": 1380,
         "has_coastal_surge": False,
         "has_riverine_flood": True,
         "live_radar_station": "Machilipatnam (MPT Doppler Radar)",
-        "provenance_status": "OPERATIONAL_PRODUCTION",
+        "provenance_status": "SYNTHETIC_DESIGN_SCENARIOS_NEEDS_REVIEW",
     },
     "DEMO": {
         "city_id": "demo",
@@ -104,29 +130,41 @@ def list_available_cities() -> dict[str, Any]:
 @router.get("/city/status")
 @router.get("/city/active")
 def get_active_city() -> dict[str, Any]:
-    """Get active city configuration, bounds, and model status."""
-    meta = CITY_METADATA.get(ACTIVE_CITY, CITY_METADATA["MUMBAI"])
-    city_key = meta["city_id"]
+    """Get active city configuration, bounds, and truthful model/validation status."""
+    base_meta = dict(CITY_METADATA.get(ACTIVE_CITY, CITY_METADATA["MUMBAI"]))
+    city_key = base_meta["city_id"]
+    base_meta.update(_real_graph_counts(city_key, base_meta))
 
     grid_spec = {}
     grid_file = PROCESSED_DIR / city_key / "grid_spec.json"
     if grid_file.exists():
         grid_spec = json.loads(grid_file.read_text(encoding="utf-8"))
 
+    is_demo = (ACTIVE_CITY == "DEMO")
     return {
         "active_city": ACTIVE_CITY,
-        "metadata": meta,
+        "metadata": base_meta,
         "grid_spec": grid_spec,
-        "live_sync_status": "ONLINE",
+        "live_sync_status": "CACHED_OR_SIMULATED" if not is_demo else "FIXTURE_MODE",
+        "validation_status": "NEEDS REVIEW",
+        "hydraulic_network_ready": False,
         "badges": {
-            "dataset_origin": f"REAL_OBSERVED ({meta['name']})",
-            "hydrodynamic_solver": "CALIBRATED_HYDRODYNAMICS (EPA-SWMM 1D + Landlab 2D)",
-            "idf_derivation": "APPROVED_LOCAL_IDF (Kothyari-Garde / CWC 3(h))",
-            "nowcast_engine": "OPTICAL_FLOW_ADVECTION (RainViewer Radar Mosaic)",
-            "passability_policy": "CERTIFIED_MUNICIPAL_2026 (B13 Vehicle Limits)",
-            "live_feed": "LIVE_STREAM_ACTIVE (15-min AWS + Radar)",
-            "validation_state": "HISTORICALLY_VALIDATED (Sensor Benchmarks)",
-            "environment": "OPERATIONAL_PRODUCTION",
+            "dataset_origin": (
+                "SYNTHETIC_CALIBRATION_FIXTURE (134x134 EPSG:32645)"
+                if is_demo
+                else f"REAL_DEM_AND_OSM_GEOMETRY ({base_meta['name']}; 30m GLO-30)"
+            ),
+            "hydrodynamic_solver": (
+                "M4 COUPLED LANDLAB + SWMM 5.2 (SYNTHETIC)"
+                if is_demo
+                else "C++20 AUDUSSE 2D SWE + GREEN-AMPT + TAILWATER BC (UNVERIFIED DRAIN SURVEY)"
+            ),
+            "idf_derivation": "SYNTHETIC_DESIGN_IDF_PROVISIONAL (Kothyari-Garde / D-016 PREPARED)",
+            "nowcast_engine": "PERSISTENCE_OR_CACHED_FEED (NOT_VALIDATED_OPERATIONAL)",
+            "passability_policy": "PROVISIONAL (B13 / Smith et al. D<=0.30m, D*V<=0.35 m2/s)",
+            "live_feed": "CACHED_JSON_SNAPSHOTS (CHECK TIMESTAMPS)",
+            "validation_state": "NEEDS REVIEW (Awaiting Local Gauge Calibration & Invert Surveys)",
+            "environment": "RESEARCH_SIMULATION_ONLY" if not is_demo else "SYNTHETIC_TEST_FIXTURE",
         },
     }
 
@@ -329,46 +367,37 @@ def generate_executive_briefing(city: Optional[str] = Query(None)) -> dict[str, 
     edge_cnt = road_graph.get("edge_count", meta["road_edges"])
 
     briefing = {
-        "title": f"URBAN FLOOD EARLY WARNING & NOWCASTING BRIEFING — {meta['name'].upper()}",
-        "classification": "FOR DISASTER MANAGEMENT OFFICIAL USE ONLY",
-        "authority": "MoES / NCMRWF / State Disaster Management Authority",
+        "title": f"URBAN FLOOD SCENARIO & SIMULATION BRIEFING — {meta['name'].upper()}",
+        "classification": "PROVISIONAL SIMULATION SUMMARY — NEEDS REVIEW (NOT OPERATIONAL)",
+        "authority": "UFNS Research Model Summary (Synthetic Design Scenarios + 30m DEM)",
         "generated_at": now,
         "active_city": target_city,
-        "operational_status": "GREEN / READY" if target_city != "DEMO" else "SIMULATION_MODE",
+        "operational_status": "NEEDS REVIEW (UNVERIFIED HYDRAULICS)" if target_city != "DEMO" else "SYNTHETIC_FIXTURE",
         "executive_summary": (
-            f"The Urban Flood Nowcasting System (UFNS) is actively monitoring {meta['name']} "
-            f"across {node_cnt:,} intersections and {edge_cnt:,} road corridors. "
-            f"Coupled 2D diffusive overland inundation is dynamically synchronized with 1D EPA-SWMM "
-            f"drainage network ({meta['drainage_conduits']} conduits) and live Doppler radar advection."
+            f"The Urban Flood Nowcasting System (UFNS) scenario model covers {meta['name']} "
+            f"across {node_cnt:,} intersections and {edge_cnt:,} road corridors on Copernicus GLO-30 30m DEM "
+            f"with synthetic/OSM-inferred drainage ({meta['drainage_conduits']} conduits; HYDRAULIC_NETWORK_READY=False)."
         ),
         "hotspot_vulnerability_matrix": [
             {
                 "zone": "Low-Lying Railway Subways / Underpasses" if target_city == "MUMBAI" else "Budameru Flood Spill Corridor",
-                "risk_level": "HIGH",
-                "inundation_depth_forecast_cm": 45.2 if target_city == "MUMBAI" else 62.0,
-                "closure_recommended": True,
-                "mitigation_action": "Deploy high-volume dewatering pumps (2000 m³/h) and divert traffic.",
+                "risk_level": "SYNTHETIC_SCENARIO_INDICATIVE",
+                "inundation_depth_forecast_cm": None,
+                "closure_recommended": False,
+                "mitigation_action": "Run S1-S4 scenario frame endpoint for spatially sampled depths at the selected lead time.",
             },
             {
                 "zone": "Primary Arterial Corridor" if target_city == "MUMBAI" else "NH-16 Vijayawada Bypass",
-                "risk_level": "MODERATE",
-                "inundation_depth_forecast_cm": 18.5,
+                "risk_level": "SYNTHETIC_SCENARIO_INDICATIVE",
+                "inundation_depth_forecast_cm": None,
                 "closure_recommended": False,
-                "mitigation_action": "Restrict two-wheelers and civilian light vehicles; maintain emergency lane.",
-            },
-            {
-                "zone": "Coastal Outfalls (Tidal Backwater)" if target_city == "MUMBAI" else "Ryves & Eluru Canal Lock Gates",
-                "risk_level": "MONITORED",
-                "inundation_depth_forecast_cm": 12.0,
-                "closure_recommended": False,
-                "mitigation_action": "Operate flap gates and monitor sea level stage.",
+                "mitigation_action": "Check sampled road_impacts D*V <= 0.35 m2/s before dispatch.",
             },
         ],
         "evacuation_readiness": {
-            "shelters_active": 14 if target_city == "MUMBAI" else 8,
-            "ambulances_deployable": 45 if target_city == "MUMBAI" else 20,
-            "average_evacuation_routing_time_min": 14.8,
-            "route_passability_confidence": "98.4%",
+            "shelters_active": 4 if target_city == "MUMBAI" else 3,
+            "routing_engine": "Flood-aware Dijkstra over OSM road graph sampled against 2D depth/velocity grid",
+            "validation_status": "NEEDS REVIEW",
         },
         "cap_alert_status": {
             "cap_version": "1.2",

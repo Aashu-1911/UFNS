@@ -3,6 +3,44 @@
 #include "routing.h"
 #include <chrono>
 
+UFNS_API int ufns_solve_inundation_timeseries(
+    const float* dem,
+    const uint8_t* land_mask,
+    int width,
+    int height,
+    float cell_size_m,
+    const float* hyetograph_mmh,
+    int num_intervals,
+    int interval_minutes,
+    int spatial_mode,
+    float cx_start,
+    float cy_start,
+    float cx_end,
+    float cy_end,
+    float sigma_frac,
+    float drain_cap_mmh,
+    float tailwater_m,
+    float k_sat_ms,
+    float psi_theta,
+    float dep_storage_m,
+    float base_imperv_frac,
+    const int* lead_times_min,
+    int num_leads,
+    float* out_depths,
+    float* out_u,
+    float* out_v,
+    ufns::MassBalanceReport* out_reports
+) {
+    return ufns::HydrodynamicSolver2D::solve_inundation_timeseries(
+        dem, land_mask, width, height, cell_size_m,
+        hyetograph_mmh, num_intervals, interval_minutes,
+        spatial_mode, cx_start, cy_start, cx_end, cy_end, sigma_frac,
+        drain_cap_mmh, tailwater_m, k_sat_ms, psi_theta, dep_storage_m, base_imperv_frac,
+        lead_times_min, num_leads,
+        out_depths, out_u, out_v, out_reports
+    );
+}
+
 UFNS_API int ufns_solve_inundation_2d(
     const float* dem,
     const uint8_t* land_mask,

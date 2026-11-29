@@ -308,15 +308,21 @@ def compile_dossier_from_scenario(scenario_id: str = "S4", lead_minutes: int = 1
         dispatched_channels_count=0,
     )
 
+    from services.contracts import CITY_METADATA, get_active_city
+    _active_c = get_active_city()
+    _c_meta = CITY_METADATA.get(_active_c, {})
+    _crs_label = _c_meta.get("crs", "EPSG:32645")
+    _dem_label = f"Copernicus DEM GLO-30 ({_c_meta.get('name', 'Bagjola Pilot Tile')})"
+
     prov_section = ProvenanceSection(
-        dem_source="Copernicus DEM GLO-30 / Bagjola Pilot Tile",
-        spatial_crs="EPSG:32645 (UTM Zone 45N)",
+        dem_source=_dem_label,
+        spatial_crs=_crs_label,
         grid_resolution_m=30.0,
-        hyetograph_derivation="Alternating-Block Design Storm (Chow et al. 1988) - D-016 Aligned",
+        hyetograph_derivation="Alternating-Block Design Storm (Chow et al. 1988) - PROVISIONAL",
         radar_weight_pct=weights.w_radar * 100.0,
         nwp_weight_pct=weights.w_nwp * 100.0,
         d016_status="PROVISIONAL_REVIEW",
-        governance_disclaimer="SIMULATION EXERCISE ONLY - NOT FOR OPERATIONAL PUBLIC DISPATCH WITHOUT NCMRWF VALIDATION",
+        governance_disclaimer="SIMULATION EXERCISE ONLY - NEEDS REVIEW / NOT FOR OPERATIONAL PUBLIC DISPATCH",
     )
 
     return FloodIncidentDossier(

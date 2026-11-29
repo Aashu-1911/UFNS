@@ -92,9 +92,15 @@ export const FloatingMetricsHUD: React.FC<FloatingMetricsHUDProps> = ({ metrics 
             </div>
           </div>
 
-          <div style={{ fontSize: '9px', color: '#94a3b8', display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '2px' }}>
-            <span>Model: <strong style={{ color: '#c084fc' }}>{metrics?.active_model || '2D SWMM'}</strong></span>
-            <span style={{ color: '#34d399', fontWeight: 700 }}>MASS CONSERVED</span>
+          <div style={{ fontSize: '9px', color: '#94a3b8', display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '2px', gap: '6px' }}>
+            <span>Model: <strong style={{ color: '#c084fc' }}>{metrics?.active_model || '2D SWE'}</strong></span>
+            <span style={{ color: metrics?.is_interpolated ? '#fbbf24' : '#34d399', fontWeight: 700 }}>
+              {metrics?.is_interpolated
+                ? 'INTERPOLATED (VISUAL)'
+                : metrics?.mass_closure_error_pct != null
+                  ? `ERR ${Number(metrics.mass_closure_error_pct).toFixed(4)}%`
+                  : 'NEEDS REVIEW'}
+            </span>
           </div>
         </div>
       )}

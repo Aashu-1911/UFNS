@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -43,6 +44,7 @@ DIST_DIR = REPO_ROOT / "apps" / "web" / "dist"
 INDEX_HTML = DIST_DIR / "index.html" if (DIST_DIR / "index.html").exists() else REPO_ROOT / "apps" / "web" / "index.html"
 
 app = FastAPI(title=APP_TITLE, version=API_VERSION)
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=1)
 
 # Mount compiled assets if available
 if (DIST_DIR / "assets").exists():
@@ -420,6 +422,12 @@ def policies() -> dict[str, Any]:
     }
 
 
+@app.post("/api/v1/scenarios/reset")
+def reset_scenario_state() -> dict[str, Any]:
+    """Flush dynamic scenario/lead/impact caches and reclaim memory before starting a new scenario."""
+    return impacts.reset_scenario_memory()
+
+
 @app.get("/api/v1/scenarios/{scenario_id}/frame")
 def scenario_frame(scenario_id: str, lead: int = Query(..., ge=0, le=180)) -> dict[str, Any]:
     """One efficient timeline payload: depth grid + road impacts + metrics."""
@@ -454,7 +462,7 @@ def scenario_road_impact(scenario_id: str, lead: int = Query(..., ge=0, le=180))
     return {
         "scenario_id": scenario_id,
         "lead_minutes": lead,
-        "road_impacts": [i.to_dict() for i in imp.values()],
+        "road_impacts": [i.to_dict() if hasattr(i, "to_dict") else i for i in imp.values()],
         "road_metrics": impacts.road_metrics(scenario_id, lead),
         "policy": impacts.policy(),
         "labels": ["SYNTHETIC", "SIMULATED", "PROVISIONAL"],

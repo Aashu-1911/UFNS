@@ -20,6 +20,7 @@ import {
   GridMeta,
   ViewTransform,
 } from '../gl/coords';
+import { sampleHotspotDepthCm, summarizeRoadImpacts } from '../utils/floodSummary';
 import {
   Layers,
   ZoomIn,
@@ -121,6 +122,12 @@ export const MapView: React.FC<MapViewProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const tileCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const floodCanvasCacheRef = useRef<{
+    depthGrid: Float32Array;
+    width: number;
+    height: number;
+    canvas: HTMLCanvasElement;
+  } | null>(null);
 
   // Viewport Transform (Pan & Zoom in World Space)
   const [transform, setTransform] = useState<ViewTransform>({
@@ -159,9 +166,10 @@ export const MapView: React.FC<MapViewProps> = ({
   }, [depthGrid]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setAnimationTime(performance.now()), 50);
+    if (isLoading) return;
+    const timer = window.setInterval(() => setAnimationTime(performance.now()), 120);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [isLoading]);
 
   // Center on focused location
   useEffect(() => {
@@ -190,9 +198,9 @@ export const MapView: React.FC<MapViewProps> = ({
     }
     return a.category === selectedAssetCategory;
   });
-  const impactValues = Object.values(roadImpacts);
-  const criticalRoadCount = impactValues.filter((impact) => impact.classification === 'IMPASSABLE' || impact.max_depth_m >= 0.3).length;
-  const cautionRoadCount = impactValues.filter((impact) => impact.classification === 'CAUTION' || (impact.max_depth_m >= 0.15 && impact.max_depth_m < 0.3)).length;
+  const roadSummary = summarizeRoadImpacts(roadImpacts, metrics);
+  const criticalRoadCount = roadSummary.critical;
+  const cautionRoadCount = roadSummary.caution;
   const activeWaterwayCount = drainage?.channels?.length || 0;
   const forecastProgress = Math.min(100, Math.max(0, (currentLead / 180) * 100));
 
@@ -392,44 +400,49 @@ export const MapView: React.FC<MapViewProps> = ({
       const rasterW = maxSX - minSX;
       const rasterH = maxSY - minSY;
 
-      const offscreen = document.createElement('canvas');
-      offscreen.width = effectiveGW;
-      offscreen.height = effectiveGH;
-      const offCtx = offscreen.getContext('2d')!;
-      const imgData = offCtx.createImageData(effectiveGW, effectiveGH);
+      let cachedFlood = floodCanvasCacheRef.current;
+      if (
+        !cachedFlood ||
+        cachedFlood.depthGrid !== depthGrid ||
+        cachedFlood.width !== effectiveGW ||
+        cachedFlood.height !== effectiveGH
+      ) {
+        const offscreen = document.createElement('canvas');
+        offscreen.width = effectiveGW;
+        offscreen.height = effectiveGH;
+        const offCtx = offscreen.getContext('2d')!;
+        const imgData = offCtx.createImageData(effectiveGW, effectiveGH);
+        const data = imgData.data;
+        const total = Math.min(depthLen, effectiveGW * effectiveGH);
 
-      for (let r = 0; r < effectiveGH; r++) {
-        for (let c = 0; c < effectiveGW; c++) {
-          const idx = r * effectiveGW + c;
-          if (idx >= depthLen) continue;
+        for (let idx = 0; idx < total; idx++) {
           const d = depthGrid[idx];
-          // Filter out shallow noise and open sea films (>= 16 cm) so ocean is not covered with solid slabs
-          const revealThreshold = 0.30 - (0.14 * easedProgress);
-          if (d >= revealThreshold) {
+          if (d >= 0.16) {
             const pIdx = idx * 4;
-            let alpha = 90;
             if (d < 0.35) {
               // 16-35 cm: Moderate waterlogging (Cyan / Aqua Water)
-              imgData.data[pIdx] = 6; imgData.data[pIdx + 1] = 182; imgData.data[pIdx + 2] = 212; alpha = 90;
+              data[pIdx] = 6; data[pIdx + 1] = 182; data[pIdx + 2] = 212; data[pIdx + 3] = 115;
             } else if (d < 0.55) {
               // 35-55 cm: Deep pooling (Deep Blue)
-              imgData.data[pIdx] = 2; imgData.data[pIdx + 1] = 132; imgData.data[pIdx + 2] = 199; alpha = 130;
+              data[pIdx] = 2; data[pIdx + 1] = 132; data[pIdx + 2] = 199; data[pIdx + 3] = 165;
             } else if (d < 0.85) {
               // 55-85 cm: Caution / Knee deep (Amber / Orange)
-              imgData.data[pIdx] = 245; imgData.data[pIdx + 1] = 158; imgData.data[pIdx + 2] = 11; alpha = 160;
+              data[pIdx] = 245; data[pIdx + 1] = 158; data[pIdx + 2] = 11; data[pIdx + 3] = 200;
             } else {
               // >85 cm: Extreme Inundation (Glowing Red)
-              imgData.data[pIdx] = 239; imgData.data[pIdx + 1] = 68; imgData.data[pIdx + 2] = 68; alpha = 190;
+              data[pIdx] = 239; data[pIdx + 1] = 68; data[pIdx + 2] = 68; data[pIdx + 3] = 225;
             }
-            imgData.data[pIdx + 3] = Math.min(230, Math.round(alpha * (0.78 + (pulse * 0.14))));
           }
         }
+        offCtx.putImageData(imgData, 0, 0);
+        cachedFlood = { depthGrid, width: effectiveGW, height: effectiveGH, canvas: offscreen };
+        floodCanvasCacheRef.current = cachedFlood;
       }
-      offCtx.putImageData(imgData, 0, 0);
 
       ctx.save();
       ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(offscreen, minSX, minSY, rasterW, rasterH);
+      ctx.globalAlpha = Math.min(0.95, (0.35 + 0.65 * easedProgress) * (0.78 + pulse * 0.14));
+      ctx.drawImage(cachedFlood.canvas, minSX, minSY, rasterW, rasterH);
       ctx.restore();
     }
 
@@ -1126,25 +1139,8 @@ export const MapView: React.FC<MapViewProps> = ({
         const [px, py] = worldToScreen(hs.utm[0], hs.utm[1], gridMeta, transform, w, h);
         if (px < -120 || px > w + 120 || py < -120 || py > h + 120) continue;
 
-        // Sample actual solver depth grid cell + nearby impacted roads (never invent multiplier depths)
-        let sampled_m = 0.0;
-        if (depthGrid && depthGrid.length > 0 && gw > 0 && gh > 0) {
-          const col = Math.floor((hs.utm[0] - ox) / cs);
-          const row = Math.floor(((oy + gh * cs) - hs.utm[1]) / cs);
-          if (row >= 0 && row < gh && col >= 0 && col < gw) {
-            sampled_m = Math.max(sampled_m, depthGrid[row * gw + col] || 0.0);
-          }
-        }
-        for (const r of roads) {
-          if (!r.geometry || r.geometry.length < 2) continue;
-          const imp = roadImpacts[r.road_id];
-          if (!imp || imp.max_depth_m == null || imp.max_depth_m <= 0) continue;
-          const mid = r.geometry[Math.floor(r.geometry.length / 2)];
-          if (Math.abs(mid[0] - hs.utm[0]) < 350 && Math.abs(mid[1] - hs.utm[1]) < 350) {
-            sampled_m = Math.max(sampled_m, imp.max_depth_m);
-          }
-        }
-        const depth_cm = Math.round(sampled_m * 100);
+        // Use identical canonical depth sampler as Left Sidebar Hotspots list
+        const depth_cm = sampleHotspotDepthCm(hs.utm, depthGrid, gridMeta, roads, roadImpacts);
 
         const isSubmerged = depth_cm >= 30;
         const markerColor = isSubmerged ? '#ef4444' : depth_cm >= 15 ? '#f59e0b' : '#06b6d4';
@@ -1548,7 +1544,7 @@ export const MapView: React.FC<MapViewProps> = ({
         className="glass-panel"
         style={{
           position: 'absolute',
-          top: '14px',
+          top: '56px',
           left: '14px',
           zIndex: 30,
           padding: '10px 12px',

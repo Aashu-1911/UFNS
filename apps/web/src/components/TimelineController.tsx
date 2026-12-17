@@ -20,6 +20,8 @@ interface TimelineControllerProps {
   bufferedLeads?: number[];
   isBuffering?: boolean;
   onPreloadHorizon?: (horizon: number) => void;
+  isPlaying?: boolean;
+  onPlayingChange?: (playing: boolean) => void;
 }
 
 const MILESTONE_JUMPS = [
@@ -40,8 +42,15 @@ export const TimelineController: React.FC<TimelineControllerProps> = ({
   bufferedLeads = [],
   isBuffering = false,
   onPreloadHorizon,
+  isPlaying: isPlayingProp,
+  onPlayingChange,
 }) => {
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [internalPlaying, setInternalPlaying] = useState<boolean>(false);
+  const isPlaying = isPlayingProp !== undefined ? isPlayingProp : internalPlaying;
+  const setIsPlaying = (next: boolean) => {
+    if (onPlayingChange) onPlayingChange(next);
+    else setInternalPlaying(next);
+  };
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [nowcastMode, setNowcastMode] = useState<'scenario' | 'radar_flow'>('radar_flow');
   

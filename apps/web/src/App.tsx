@@ -25,6 +25,30 @@ interface CachedFrame {
   grid?: any;
 }
 
+const MAX_CACHED_FRAMES = 18;
+const SCENARIO_SWITCH_WAIT_SECONDS = 10;
+
+const createEmptyMetrics = (lead = 0): MetricsSummary => ({
+  lead_minutes: lead,
+  rainfall_rate_mmh: 0.0,
+  peak_depth_m: 0.0,
+  flooded_area_m2: 0.0,
+  dry_roads_count: 0,
+  passable_roads_count: 0,
+  impassable_roads_count: 0,
+  unknown_hazard_roads_count: 0,
+  surcharged_nodes_count: 0,
+  storage_volume_m3: 0.0,
+  outfall_q_m3s: 0.0,
+  max_velocity_ms: 0.0,
+  mass_closure_error_pct: null,
+  flood_trend: 'STABLE',
+  is_interpolated: false,
+  validation_status: 'NEEDS REVIEW',
+  active_model: 'C++20 Audusse 2D SWE',
+  dataset_source: 'SYNTHETIC_DESIGN',
+});
+
 export const App: React.FC = () => {
   // Active City State
   const [activeCity, setActiveCity] = useState<CityId>('MUMBAI');
@@ -33,8 +57,11 @@ export const App: React.FC = () => {
   // Core Simulation & Scenario State
   const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
   const [activeScenarioId, setActiveScenarioId] = useState<string>('S4');
-  const [currentLead, setCurrentLead] = useState<number>(30);
+  const [currentLead, setCurrentLead] = useState<number>(0);
   const [currentTimeStep, setCurrentTimeStep] = useState<number>(5);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [switchCountdown, setSwitchCountdown] = useState<number | null>(null);
+  const [pendingScenarioLabel, setPendingScenarioLabel] = useState<string>('');
 
   // Basemap & Asset Filter State
   const [basemapStyle, setBasemapStyle] = useState<'vector' | 'dark' | 'voyager' | 'satellite' | 'cad'>('dark');
@@ -63,8 +90,12 @@ export const App: React.FC = () => {
   const [isPinMode, setIsPinMode] = useState<'origin' | 'destination' | null>(null);
   const [focusedLocation, setFocusedLocation] = useState<{ x: number; y: number; zoom?: number; name?: string } | null>(null);
 
-  // In-Memory Fast Frame Cache & Pre-Buffering State
+  // In-Memory Fast Bounded Frame Cache & Pre-Buffering State
   const frameCacheRef = useRef<Map<string, CachedFrame>>(new Map());
+  const scenarioEpochRef = useRef<number>(0);
+  const frameAbortRef = useRef<AbortController | null>(null);
+  const preloadAbortRef = useRef<AbortController | null>(null);
+  const routeAbortRef = useRef<AbortController | null>(null);
   const [bufferedLeads, setBufferedLeads] = useState<number[]>([]);
   const [isBuffering, setIsBuffering] = useState<boolean>(false);
 
@@ -89,28 +120,41 @@ export const App: React.FC = () => {
     risk: false,
   });
 
-  // Loading indicator state
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  // Loading indicator state (city loading strictly separated from frame loading so useEffects never loop)
+  const [isCityLoading, setIsCityLoading] = useState<boolean>(true);
+  const [isFrameLoading, setIsFrameLoading] = useState<boolean>(false);
   const [loadingMessage, setLoadingMessage] = useState<string>('Initializing High-Resolution Flood Engine...');
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Real-Time Metrics State
-  const [metrics, setMetrics] = useState<MetricsSummary>({
-    lead_minutes: 30,
-    rainfall_rate_mmh: 45.0,
-    peak_depth_m: 0.61,
-    flooded_area_m2: 384000,
-    dry_roads_count: 1948,
-    passable_roads_count: 34,
-    impassable_roads_count: 18,
-    surcharged_nodes_count: 48,
-    storage_volume_m3: 124000,
-    outfall_q_m3s: 82.5,
-    active_model: 'Hydrodynamic (2D)',
-    dataset_source: 'REAL_OBSERVED',
-  });
+  // Real-Time Metrics State (always starts cleanly at zeroed T+0m baseline)
+  const [metrics, setMetrics] = useState<MetricsSummary>(() => createEmptyMetrics(0));
 
-  // Helper to parse raw API frame payload
-  const parseFramePayload = useCallback((data: any, scenarioId: string, lead: number): CachedFrame => {
+  // Bounded LRU cache helper: isolates cache strictly to active scenario & caps RAM
+  const putBoundedFrame = useCallback((scenarioId: string, lead: number, frame: CachedFrame) => {
+    const cache = frameCacheRef.current;
+    const prefix = `${scenarioId}_`;
+    for (const k of Array.from(cache.keys())) {
+      if (!k.startsWith(prefix)) {
+        cache.delete(k);
+      }
+    }
+    const key = `${scenarioId}_${lead}`;
+    if (cache.has(key)) {
+      cache.delete(key);
+    } else if (cache.size >= MAX_CACHED_FRAMES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(key, frame);
+  }, []);
+
+  const gridMetaRef = useRef<GridMeta>(gridMeta);
+  gridMetaRef.current = gridMeta;
+
+  // Helper to parse raw API frame payload (stores compact RoadImpact objects to curb heap size)
+  const parseFramePayload = useCallback((data: any, _scenarioId: string, lead: number): CachedFrame => {
     const rawDepth = data.depth || data.depth_grid || data.grid_depth;
     let parsedDepth: Float32Array;
     if (rawDepth) {
@@ -129,42 +173,37 @@ export const App: React.FC = () => {
         parsedDepth = new Float32Array(rawDepth);
       }
     } else {
-      parsedDepth = new Float32Array(gridMeta.width * gridMeta.height);
+      parsedDepth = new Float32Array(gridMetaRef.current.width * gridMetaRef.current.height);
     }
 
     const impacts: Record<string, RoadImpact> = {};
     if (Array.isArray(data.road_impacts)) {
-      data.road_impacts.forEach((v: any) => {
+      for (let i = 0; i < data.road_impacts.length; i++) {
+        const v = data.road_impacts[i];
         const rId = v.road_id || v.id;
         if (rId) {
           impacts[rId] = {
             road_id: rId,
             classification: v.classification || (v.status === 'IMPASSABLE' ? 'IMPASSABLE' : (v.max_depth_m > 0.15 ? 'CAUTION' : 'DRY')),
             max_depth_m: v.max_depth_m ?? v.peak_depth_m ?? v.depth_m ?? 0.0,
-            mean_depth_m: v.mean_depth_m,
             hazard_score: v.hazard_score,
             hazard_level: v.hazard_level,
             flood_trend: v.flood_trend,
-            confidence: v.confidence,
-            blockage_cause: v.blockage_cause,
             passability: v.passability || (v.status === 'IMPASSABLE' ? 'IMPASSABLE' : 'PASSABLE'),
             is_passable: v.is_passable ?? (v.status !== 'IMPASSABLE'),
             effective_speed_kmh: v.effective_speed_kmh ?? v.velocity_ms ?? 30.0,
           };
         }
-      });
+      }
     } else if (data.road_impacts && typeof data.road_impacts === 'object') {
       Object.entries(data.road_impacts).forEach(([k, v]: [string, any]) => {
         impacts[k] = {
           road_id: k,
           classification: v.classification || (v.status === 'IMPASSABLE' ? 'IMPASSABLE' : 'DRY'),
           max_depth_m: v.max_depth_m ?? v.depth_m ?? 0.0,
-          mean_depth_m: v.mean_depth_m,
           hazard_score: v.hazard_score,
           hazard_level: v.hazard_level,
           flood_trend: v.flood_trend,
-          confidence: v.confidence,
-          blockage_cause: v.blockage_cause,
           passability: v.passability || (v.status === 'IMPASSABLE' ? 'IMPASSABLE' : 'PASSABLE'),
           is_passable: v.is_passable ?? (v.status !== 'IMPASSABLE'),
           effective_speed_kmh: v.effective_speed_kmh ?? v.velocity_ms ?? 0.0,
@@ -218,7 +257,7 @@ export const App: React.FC = () => {
       metrics: parsedMetrics,
       grid: gridObj,
     };
-  }, [gridMeta.width, gridMeta.height, telemetry?.precip_rate_mmh, roads.length]);
+  }, []);
 
   // Sub-frame linear interpolation
   const getInterpolatedFrame = useCallback((scenarioId: string, exactLead: number): CachedFrame | null => {
@@ -243,8 +282,9 @@ export const App: React.FC = () => {
         interpDepth[i] = lowerFrame.depth[i] * (1 - alpha) + upperFrame.depth[i] * alpha;
       }
 
+      const refMetrics = alpha < 0.5 ? lowerFrame.metrics : upperFrame.metrics;
       const interpMetrics: MetricsSummary = {
-        ...lowerFrame.metrics,
+        ...refMetrics,
         lead_minutes: exactLead,
         is_interpolated: true,
         peak_depth_m: lowerFrame.metrics.peak_depth_m * (1 - alpha) + upperFrame.metrics.peak_depth_m * alpha,
@@ -252,9 +292,10 @@ export const App: React.FC = () => {
         rainfall_rate_mmh: lowerFrame.metrics.rainfall_rate_mmh * (1 - alpha) + upperFrame.metrics.rainfall_rate_mmh * alpha,
         outfall_q_m3s: lowerFrame.metrics.outfall_q_m3s * (1 - alpha) + upperFrame.metrics.outfall_q_m3s * alpha,
         storage_volume_m3: lowerFrame.metrics.storage_volume_m3 * (1 - alpha) + upperFrame.metrics.storage_volume_m3 * alpha,
-        impassable_roads_count: Math.round(lowerFrame.metrics.impassable_roads_count * (1 - alpha) + upperFrame.metrics.impassable_roads_count * alpha),
-        passable_roads_count: Math.round(lowerFrame.metrics.passable_roads_count * (1 - alpha) + upperFrame.metrics.passable_roads_count * alpha),
-        dry_roads_count: Math.round(lowerFrame.metrics.dry_roads_count * (1 - alpha) + upperFrame.metrics.dry_roads_count * alpha),
+        impassable_roads_count: refMetrics.impassable_roads_count,
+        passable_roads_count: refMetrics.passable_roads_count,
+        dry_roads_count: refMetrics.dry_roads_count,
+        unknown_hazard_roads_count: refMetrics.unknown_hazard_roads_count,
       };
 
       const blendedFrame: CachedFrame = {
@@ -269,12 +310,55 @@ export const App: React.FC = () => {
     return lowerFrame || upperFrame || null;
   }, []);
 
-  // Pre-load horizon frames in background
+  // Unified atomic cleaner for scenario/city switches (aborts in-flight HTTP, frees browser RAM, clears UI)
+  const clearAllWebsiteState = useCallback((nextScenarioId?: string) => {
+    scenarioEpochRef.current += 1;
+    if (frameAbortRef.current) {
+      frameAbortRef.current.abort();
+      frameAbortRef.current = null;
+    }
+    if (preloadAbortRef.current) {
+      preloadAbortRef.current.abort();
+      preloadAbortRef.current = null;
+    }
+    if (routeAbortRef.current) {
+      routeAbortRef.current.abort();
+      routeAbortRef.current = null;
+    }
+    lastRouteParamsRef.current = null;
+    frameCacheRef.current.clear();
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setBufferedLeads([]);
+    setDepthGrid(null);
+    setRoadImpacts({});
+    setActiveRoute(null);
+    setFocusedLocation(null);
+    setIsPinMode(null);
+    setMetrics(createEmptyMetrics(0));
+    setCurrentLead(0);
+    setLoadError(null);
+    setIsFrameLoading(false);
+    if (nextScenarioId) {
+      setActiveScenarioId(nextScenarioId);
+    }
+  }, []);
+
+  // Pre-load horizon frames in background (strictly bounded LRU + epoch/abort guarded)
   const preloadHorizon = useCallback(async (horizonMinutes = 60, stepMinutes = 5) => {
+    if (switchCountdown !== null) return;
+    const epoch = scenarioEpochRef.current;
+    const scenId = activeScenarioId;
+
+    if (preloadAbortRef.current) preloadAbortRef.current.abort();
+    const ctrl = new AbortController();
+    preloadAbortRef.current = ctrl;
+
     setIsBuffering(true);
+    const maxLeads = Math.min(horizonMinutes, (MAX_CACHED_FRAMES - 2) * stepMinutes);
     const leadsToFetch: number[] = [];
-    for (let l = 0; l <= horizonMinutes; l += stepMinutes) {
-      const key = `${activeScenarioId}_${l}`;
+    for (let l = 0; l <= maxLeads; l += stepMinutes) {
+      const key = `${scenId}_${l}`;
       if (!frameCacheRef.current.has(key)) {
         leadsToFetch.push(l);
       }
@@ -285,40 +369,50 @@ export const App: React.FC = () => {
       return;
     }
 
-    const batchSize = 4;
+    const batchSize = 1;
     for (let i = 0; i < leadsToFetch.length; i += batchSize) {
+      if (ctrl.signal.aborted || epoch !== scenarioEpochRef.current) break;
       const batch = leadsToFetch.slice(i, i + batchSize);
       await Promise.all(
         batch.map(async (lead) => {
+          if (ctrl.signal.aborted || epoch !== scenarioEpochRef.current) return;
           try {
-            const url = activeScenarioId === 'REALTIME'
+            const url = scenId === 'REALTIME'
               ? `/api/v1/nowcast/realtime/frame?lead=${lead}`
-              : `/api/v1/scenarios/${activeScenarioId}/frame?lead=${lead}`;
-            const res = await fetch(url);
-            if (res.ok) {
-              const data = await res.json();
-              const cached = parseFramePayload(data, activeScenarioId, lead);
-              frameCacheRef.current.set(`${activeScenarioId}_${lead}`, cached);
+              : `/api/v1/scenarios/${scenId}/frame?lead=${lead}`;
+            const res = await fetch(url, { signal: ctrl.signal });
+            if (!res.ok || epoch !== scenarioEpochRef.current) return;
+            const data = await res.json();
+            if (epoch !== scenarioEpochRef.current) return;
+            const cached = parseFramePayload(data, scenId, lead);
+            putBoundedFrame(scenId, lead, cached);
+          } catch (e: any) {
+            if (e?.name !== 'AbortError') {
+              console.warn(`Error preloading frame ${lead}:`, e);
             }
-          } catch (e) {
-            console.warn(`Error preloading frame ${lead}:`, e);
           }
         })
       );
 
+      if (epoch !== scenarioEpochRef.current || ctrl.signal.aborted) break;
       const buffered = Array.from(frameCacheRef.current.keys())
-        .filter((k) => k.startsWith(`${activeScenarioId}_`))
+        .filter((k) => k.startsWith(`${scenId}_`))
         .map((k) => parseInt(k.split('_')[1], 10))
         .sort((a, b) => a - b);
       setBufferedLeads(buffered);
     }
-    setIsBuffering(false);
-  }, [activeScenarioId, parseFramePayload]);
+    if (epoch === scenarioEpochRef.current) {
+      setIsBuffering(false);
+    }
+  }, [activeScenarioId, parseFramePayload, putBoundedFrame, switchCountdown]);
 
-  // Load single or interpolated frame
+  // Load single or interpolated frame (ONLY requests valid 5-min solver keyframes -> 0 HTTP 400 errors)
   const loadFrame = useCallback(async (scenarioId: string, lead: number, showBlockingLoader = false) => {
-    const cached = getInterpolatedFrame(scenarioId, lead);
-    if (cached) {
+    const epoch = scenarioEpochRef.current;
+    const clampedLead = Math.max(0, Math.min(180, Math.round(lead)));
+    const cached = getInterpolatedFrame(scenarioId, clampedLead);
+    if (cached && (!cached.metrics.is_interpolated || frameCacheRef.current.has(`${scenarioId}_${Math.min(180, Math.floor(clampedLead / 5) * 5 + 5)}`))) {
+      if (epoch !== scenarioEpochRef.current) return;
       setDepthGrid(cached.depth);
       setRoadImpacts(cached.roadImpacts);
       setMetrics(cached.metrics);
@@ -326,49 +420,91 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (frameAbortRef.current) frameAbortRef.current.abort();
+    const ctrl = new AbortController();
+    frameAbortRef.current = ctrl;
+
+    const lower = Math.floor(clampedLead / 5) * 5;
+    const upper = Math.min(180, lower + 5);
+    const needed = clampedLead % 5 === 0
+      ? [lower]
+      : Array.from(new Set([lower, upper])).filter((k) => !frameCacheRef.current.has(`${scenarioId}_${k}`));
+
     if (showBlockingLoader) {
-      setIsLoading(true);
-      setLoadingMessage(`Solving Coupled Hydrodynamic Equations (T+${lead}m)...`);
+      setIsFrameLoading(true);
+      setLoadingMessage(`Solving Coupled Hydrodynamic Equations (T+${clampedLead}m)...`);
     }
+
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 30000);
 
     try {
-      const url = scenarioId === 'REALTIME'
-        ? `/api/v1/nowcast/realtime/frame?lead=${lead}`
-        : `/api/v1/scenarios/${scenarioId}/frame?lead=${lead}`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        const parsed = parseFramePayload(data, scenarioId, lead);
-        frameCacheRef.current.set(`${scenarioId}_${lead}`, parsed);
-        setDepthGrid(parsed.depth);
-        setRoadImpacts(parsed.roadImpacts);
-        setMetrics(parsed.metrics);
-        if (parsed.grid) setGridMeta((prev) => ({ ...prev, ...parsed.grid }));
+      await Promise.all(
+        needed.map(async (kLead) => {
+          const url = scenarioId === 'REALTIME'
+            ? `/api/v1/nowcast/realtime/frame?lead=${kLead}`
+            : `/api/v1/scenarios/${scenarioId}/frame?lead=${kLead}`;
+          const res = await fetch(url, { signal: ctrl.signal });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status} loading ${scenarioId} frame T+${kLead}m`);
+          }
+          if (epoch === scenarioEpochRef.current) {
+            const data = await res.json();
+            if (epoch !== scenarioEpochRef.current) return;
+            const parsed = parseFramePayload(data, scenarioId, kLead);
+            putBoundedFrame(scenarioId, kLead, parsed);
+          }
+        })
+      );
 
-        setBufferedLeads((prev) => Array.from(new Set([...prev, lead])).sort((a, b) => a - b));
+      if (epoch !== scenarioEpochRef.current) return;
+      setLoadError(null);
+      const resolved = getInterpolatedFrame(scenarioId, clampedLead);
+      if (resolved) {
+        setDepthGrid(resolved.depth);
+        setRoadImpacts(resolved.roadImpacts);
+        setMetrics(resolved.metrics);
+        if (resolved.grid) setGridMeta((prev) => ({ ...prev, ...resolved.grid }));
       }
-    } catch (e) {
-      console.error('Error fetching frame:', e);
+      const buffered = Array.from(frameCacheRef.current.keys())
+        .filter((k) => k.startsWith(`${scenarioId}_`))
+        .map((k) => parseInt(k.split('_')[1], 10))
+        .sort((a, b) => a - b);
+      setBufferedLeads(buffered);
+    } catch (e: any) {
+      if (timedOut && epoch === scenarioEpochRef.current) {
+        setLoadError(`Timed out loading ${scenarioId} T+${clampedLead}m — click Retry`);
+      } else if (e?.name !== 'AbortError') {
+        console.error('Error fetching frame:', e);
+        if (epoch === scenarioEpochRef.current) {
+          setLoadError(e?.message || `Failed to load ${scenarioId} T+${clampedLead}m`);
+        }
+      }
     } finally {
-      if (showBlockingLoader) setIsLoading(false);
+      window.clearTimeout(timeoutId);
+      if (showBlockingLoader && epoch === scenarioEpochRef.current) setIsFrameLoading(false);
     }
-  }, [getInterpolatedFrame, parseFramePayload]);
+  }, [getInterpolatedFrame, parseFramePayload, putBoundedFrame]);
 
   // Load City Data (strictly invalidates cached frames & stale state on city switch)
   const loadCityData = useCallback(async (city: CityId) => {
-    setIsLoading(true);
+    clearAllWebsiteState();
+    const epoch = scenarioEpochRef.current;
+    setIsCityLoading(true);
     setLoadingMessage(`Loading High-Precision GIS Topography & Drainage Network for ${city}...`);
-    frameCacheRef.current.clear();
-    setBufferedLeads([]);
-    setActiveRoute(null);
-    setDepthGrid(null);
-    setRoadImpacts({});
+    setRoads([]);
+    setDrainage(null);
+    setCriticalAssets([]);
     try {
       await fetch('/api/v1/city/switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ city_id: city }),
       });
+      await fetch('/api/v1/scenarios/reset', { method: 'POST' });
 
       const [metaRes, scenRes, roadsRes, drainRes, assetsRes, telemRes] = await Promise.all([
         fetch('/api/v1/city/active'),
@@ -428,12 +564,17 @@ export const App: React.FC = () => {
         setOriginCoord([462400.0, 1825200.0]); // PNBS Bus Station
         setDestCoord([463200.0, 1826400.0]);   // GGH Hospital
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Error loading city data:', e);
+      if (epoch === scenarioEpochRef.current) {
+        setLoadError(e?.message || `Failed to load city ${city}`);
+      }
     } finally {
-      setIsLoading(false);
+      if (epoch === scenarioEpochRef.current) {
+        setIsCityLoading(false);
+      }
     }
-  }, []);
+  }, [clearAllWebsiteState]);
 
   // Track active route params to auto-refresh when scenario/lead changes manually
   const lastRouteParamsRef = useRef<{
@@ -450,22 +591,30 @@ export const App: React.FC = () => {
     mode: string = 'flood_aware',
     vehicleProfile: string = 'LIGHT_VEHICLE'
   ): Promise<RouteResponse | null> => {
+    if (switchCountdown !== null) return null;
+    const epoch = scenarioEpochRef.current;
+    if (routeAbortRef.current) routeAbortRef.current.abort();
+    const ctrl = new AbortController();
+    routeAbortRef.current = ctrl;
+
     lastRouteParamsRef.current = { origin, destination, mode, vehicleProfile };
     try {
       const res = await fetch('/api/v1/routes', {
         method: 'POST',
+        signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           scenario_id: activeScenarioId,
-          lead: currentLead,
+          lead: Math.max(0, Math.min(180, Math.round(currentLead / 5) * 5)),
           origin,
           destination,
           mode,
           vehicle_profile: vehicleProfile,
         }),
       });
-      if (res.ok) {
+      if (res.ok && epoch === scenarioEpochRef.current) {
         const routeData = await res.json();
+        if (epoch !== scenarioEpochRef.current) return null;
         const found = Boolean(routeData.route_found ?? false);
         const waypoints = found ? (routeData.waypoints || routeData.flood_aware?.coordinates || []) : [];
         const mapped: RouteResponse = {
@@ -509,14 +658,18 @@ export const App: React.FC = () => {
           ),
           provenance_label: routeData.validation_status || 'NEEDS REVIEW',
         };
-        setActiveRoute(mapped);
-        return mapped;
+        if (epoch === scenarioEpochRef.current) {
+          setActiveRoute(mapped);
+          return mapped;
+        }
       }
-    } catch (e) {
-      console.error('Route calculation error:', e);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') {
+        console.error('Route calculation error:', e);
+      }
     }
     return null;
-  }, [activeScenarioId, currentLead]);
+  }, [activeScenarioId, currentLead, switchCountdown]);
 
   // Canvas click handler when user drops pins on map
   const handleMapClickCoord = (coord: [number, number]) => {
@@ -538,25 +691,58 @@ export const App: React.FC = () => {
     setFocusedLocation(null);
   };
 
-  // Initial Startup
+  // Clean Scenario Switch Handler: clears all old state immediately, resets backend caches, waits 10s, then starts from T+0m
+  const handleScenarioChange = useCallback((nextScenarioId: string) => {
+    if (nextScenarioId === activeScenarioId && switchCountdown === null) {
+      return;
+    }
+    const meta = scenarios.find((s) => s.scenario_id === nextScenarioId);
+    setPendingScenarioLabel(meta?.title || meta?.display_name || nextScenarioId);
+    clearAllWebsiteState(nextScenarioId);
+    setSwitchCountdown(SCENARIO_SWITCH_WAIT_SECONDS);
+    // Flush backend scenario caches & reclaim RAM asynchronously while countdown runs
+    fetch('/api/v1/scenarios/reset', { method: 'POST' }).catch(() => {});
+  }, [activeScenarioId, switchCountdown, scenarios, clearAllWebsiteState]);
+
+  // 10-second Scenario Cleanup Countdown Ticker
   useEffect(() => {
+    if (switchCountdown === null) return;
+    if (switchCountdown <= 0) {
+      setSwitchCountdown(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSwitchCountdown((prev) => (prev !== null && prev > 1 ? prev - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [switchCountdown]);
+
+  // Initial Startup / City Switch
+  useEffect(() => {
+    setSwitchCountdown(null);
     loadCityData(activeCity);
   }, [activeCity, loadCityData]);
 
-  // When scenario changes
+  // Single authoritative frame loader: depends strictly on isCityLoading (never isFrameLoading -> zero re-trigger loops!)
   useEffect(() => {
-    loadFrame(activeScenarioId, currentLead, false);
-    preloadHorizon(60, 5);
-  }, [activeScenarioId, preloadHorizon]);
+    if (isCityLoading || switchCountdown !== null) return;
+    loadFrame(activeScenarioId, currentLead, currentLead === 0);
+  }, [activeCity, activeScenarioId, currentLead, isCityLoading, switchCountdown, loadFrame]);
 
-  // When lead changes
-  useEffect(() => {
-    loadFrame(activeScenarioId, currentLead, false);
-  }, [currentLead, activeScenarioId, loadFrame]);
+  const hasLoadedFrame = depthGrid !== null;
 
-  // Auto-refresh active route (debounced) when scenario or lead changes so route stays synced with flood state
+  // Background horizon preload starts ONLY AFTER T+0m renders (zero duplicate T+0m stampede)
   useEffect(() => {
-    if (!lastRouteParamsRef.current) return;
+    if (isCityLoading || isFrameLoading || switchCountdown !== null || !hasLoadedFrame) return;
+    const t = window.setTimeout(() => {
+      preloadHorizon(45, 5);
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [activeCity, activeScenarioId, isCityLoading, isFrameLoading, switchCountdown, hasLoadedFrame, preloadHorizon]);
+
+  // Auto-refresh active route (debounced) when scenario or lead changes after countdown completes
+  useEffect(() => {
+    if (switchCountdown !== null || !lastRouteParamsRef.current) return;
     const timer = window.setTimeout(() => {
       const p = lastRouteParamsRef.current;
       if (p) {
@@ -564,7 +750,7 @@ export const App: React.FC = () => {
       }
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [activeScenarioId, currentLead, handleCalculateRoute]);
+  }, [activeScenarioId, currentLead, switchCountdown, handleCalculateRoute]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', background: '#030712', overflow: 'hidden' }}>
@@ -572,11 +758,9 @@ export const App: React.FC = () => {
       <Navbar
         activeCity={activeCity}
         onCityChange={(city) => {
+          setSwitchCountdown(null);
+          clearAllWebsiteState();
           setActiveCity(city);
-          setActiveRoute(null);
-          lastRouteParamsRef.current = null;
-          frameCacheRef.current.clear();
-          setBufferedLeads([]);
         }}
         cityMeta={cityMeta}
         telemetry={telemetry}
@@ -588,10 +772,7 @@ export const App: React.FC = () => {
         <SidebarTabs
           scenarios={scenarios}
           activeScenarioId={activeScenarioId}
-          onScenarioChange={(scId) => {
-            setActiveScenarioId(scId);
-            setCurrentLead(30);
-          }}
+          onScenarioChange={handleScenarioChange}
           currentLead={currentLead}
           telemetry={telemetry}
           activeRoute={activeRoute}
@@ -599,6 +780,9 @@ export const App: React.FC = () => {
           criticalAssets={criticalAssets}
           roads={roads}
           roadImpacts={roadImpacts}
+          depthGrid={depthGrid}
+          gridMeta={gridMeta}
+          metrics={metrics}
           activeCity={activeCity}
           focusedLocation={focusedLocation}
           onFocusLocation={handleFocusLocation}
@@ -629,7 +813,7 @@ export const App: React.FC = () => {
             minDepthThreshold={0.02}
             layers={layers}
             onLayersChange={setLayers}
-            isLoading={isLoading}
+            isLoading={isCityLoading || isFrameLoading}
             loadingMessage={loadingMessage}
             telemetry={telemetry}
             basemapStyle={basemapStyle}
@@ -645,6 +829,136 @@ export const App: React.FC = () => {
             activeScenarioId={activeScenarioId}
             metrics={metrics}
           />
+
+          {/* Explicit Scenario Loading Error Banner with Retry (never silently stalls) */}
+          {loadError && switchCountdown === null && (
+            <div
+              style={{
+                position: 'absolute',
+                top: '56px',
+                right: '14px',
+                zIndex: 65,
+                background: 'rgba(127, 29, 29, 0.94)',
+                border: '1px solid #ef4444',
+                borderRadius: '8px',
+                padding: '8px 12px',
+                color: '#fecaca',
+                fontSize: '11px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+              }}
+            >
+              <span>⚠️ {loadError}</span>
+              <button
+                onClick={() => {
+                  setLoadError(null);
+                  loadFrame(activeScenarioId, currentLead, true);
+                }}
+                style={{
+                  background: '#ef4444',
+                  color: '#fff',
+                  border: 'none',
+                  borderRadius: '4px',
+                  padding: '3px 8px',
+                  fontSize: '10px',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {/* Clean 10-Second Scenario Reset & Memory Purge Countdown Overlay */}
+          {switchCountdown !== null && (
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                background: 'rgba(2, 6, 23, 0.82)',
+                backdropFilter: 'blur(6px)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 60,
+              }}
+            >
+              <div
+                style={{
+                  width: '400px',
+                  maxWidth: '90vw',
+                  background: '#0b1120',
+                  border: '1.5px solid #0284c7',
+                  borderRadius: '12px',
+                  padding: '20px',
+                  boxShadow: '0 20px 50px rgba(0, 0, 0, 0.65)',
+                  color: '#f8fafc',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 900, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                    Resetting Scenario Environment
+                  </span>
+                  <span
+                    style={{
+                      fontSize: '14px',
+                      fontWeight: 900,
+                      color: '#34d399',
+                      background: '#064e3b',
+                      padding: '2px 10px',
+                      borderRadius: '6px',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {switchCountdown}s
+                  </span>
+                </div>
+
+                <div style={{ fontSize: '13px', fontWeight: 700, color: '#e2e8f0', marginBottom: '6px' }}>
+                  Preparing {pendingScenarioLabel || activeScenarioId} from T+0m
+                </div>
+                <div style={{ fontSize: '11px', color: '#94a3b8', lineHeight: 1.45, marginBottom: '12px' }}>
+                  Cleared previous flood rasters, road impact indices, active routes, map pins, and backend lead caches to eliminate stale data conflicts and reclaim RAM.
+                </div>
+
+                {/* Progress Bar */}
+                <div style={{ width: '100%', height: '6px', background: '#1e293b', borderRadius: '999px', overflow: 'hidden', marginBottom: '12px' }}>
+                  <div
+                    style={{
+                      height: '100%',
+                      width: `${Math.round(((SCENARIO_SWITCH_WAIT_SECONDS - switchCountdown) / SCENARIO_SWITCH_WAIT_SECONDS) * 100)}%`,
+                      background: 'linear-gradient(90deg, #0284c7, #10b981)',
+                      transition: 'width 0.3s ease',
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '10px', color: '#64748b' }}>
+                    Auto-starting at T+0m when timer hits 0s...
+                  </span>
+                  <button
+                    onClick={() => setSwitchCountdown(null)}
+                    style={{
+                      background: '#0284c7',
+                      color: '#ffffff',
+                      border: 'none',
+                      borderRadius: '5px',
+                      padding: '5px 12px',
+                      fontSize: '10px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Start Now
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -658,6 +972,8 @@ export const App: React.FC = () => {
         bufferedLeads={bufferedLeads}
         isBuffering={isBuffering}
         onPreloadHorizon={preloadHorizon}
+        isPlaying={isPlaying}
+        onPlayingChange={setIsPlaying}
       />
 
       {/* 4. Bottom Real-Time Telemetry Metrics Strip */}

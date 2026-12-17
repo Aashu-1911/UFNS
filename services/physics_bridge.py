@@ -191,10 +191,13 @@ def _numpy_transient_timeseries(
     drain_cap_ms[~mask] = 0.0
 
     h = np.zeros_like(zb, dtype=np.float64)
-    # Physical pre-existing estuarine pocket equilibrium if sub-tide (capped <= 0.25m)
-    if 0.0 < spec.tailwater_level_m < 10.0:
-        sub_tide = mask & (zb < spec.tailwater_level_m - 0.05)
-        h[sub_tide] = np.minimum(0.25, (spec.tailwater_level_m - zb[sub_tide]) * 0.15)
+    # Chronic pre-existing estuarine/river-channel depression baseline matching C++ solver
+    if 1.0 <= spec.tailwater_level_m < 10.0:
+        creek = mask & (zb <= 0.15)
+        h[creek] = np.minimum(0.36, 0.18 + (0.15 - zb[creek]) * 1.1)
+    elif spec.tailwater_level_m >= 15.0:
+        riv = mask & (zb <= 7.4)
+        h[riv] = np.minimum(0.24, 0.12 + (7.4 - zb[riv]) * 0.06)
 
     infilt_cum = np.zeros_like(zb, dtype=np.float64)
     cell_area = float(cell_size_m * cell_size_m)
@@ -289,7 +292,13 @@ def _numpy_transient_timeseries(
             h_avail -= f_act
 
             dh_tail = (zb + h_avail) - spec.tailwater_level_m
-            tail_eff = np.where(dh_tail > 0.0, np.minimum(1.0, dh_tail / 0.8), 0.0)
+            grav_eff = np.where(dh_tail > 0.0, np.minimum(1.0, dh_tail / 0.8), 0.0)
+            pump_eff = np.where(
+                (drain_cap_ms > 0.0) & (h_avail > 0.25),
+                np.minimum(0.60, 0.10 + 0.30 * (h_avail - 0.25)),
+                0.0,
+            )
+            tail_eff = np.maximum(grav_eff, pump_eff)
             mobile_h = np.maximum(0.0, h_avail - env.depression_storage_m * 0.5)
             d_rem = np.minimum(drain_cap_ms * tail_eff * dt, mobile_h)
             d_rem[~mask] = 0.0

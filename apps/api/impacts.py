@@ -16,9 +16,11 @@ Key scientific fixes (Audit):
 from __future__ import annotations
 
 import collections
+import gc
 import heapq
 import json
 import math
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,12 @@ from services.routing.policy import POLICY, VEHICLE_HAZARD_PROFILES, evaluate_se
 from services.routing.roads import NETWORK, cell_to_projected
 from services.routing.router import compute_route
 from services.scenarios.artifacts import (
+    _city_lead_snapshot_cached,
     _city_timeseries_bundle,
+    _load_mb_map,
+    clear_artifact_caches,
+    get_city_lead_snapshot,
+    get_depth_grid as _artifacts_get_depth_grid,
     get_mass_balance,
     get_velocity_grids,
     load_city_dem_and_mask,
@@ -187,24 +194,39 @@ def policy() -> dict[str, Any]:
 def clear_caches():
     _road_network_cached.cache_clear()
     _road_sample_index.cache_clear()
+    _road_sample_packed.cache_clear()
     _depth_grid_cached.cache_clear()
     _city_lead_impacts_cached.cache_clear()
     _impact_index_cached.cache_clear()
     _rainfall_grid_cached.cache_clear()
     _load_city_road_routing_graph.cache_clear()
+    clear_artifact_caches()
 
 
-@lru_cache(maxsize=1024)
+def reset_scenario_memory() -> dict[str, Any]:
+    """Flush dynamic scenario/lead caches & reclaim RAM while keeping static road/DEM geometry."""
+    _depth_grid_cached.cache_clear()
+    _city_lead_impacts_cached.cache_clear()
+    _impact_index_cached.cache_clear()
+    _rainfall_grid_cached.cache_clear()
+    _city_lead_snapshot_cached.cache_clear()
+    _city_timeseries_bundle.cache_clear()
+    _artifacts_get_depth_grid.cache_clear()
+    _load_mb_map.cache_clear()
+    collected = gc.collect()
+    return {
+        "status": "CLEARED",
+        "active_city": _active_city_upper(),
+        "gc_collected_objects": int(collected),
+    }
+
+
+@lru_cache(maxsize=64)
 def _depth_grid_cached(sid: str, lead: int, city_key: str) -> np.ndarray:
     """Simulated mass-conservation depth grid (m) for one scenario snapshot."""
     norm_sid = resolve_scenario_id(sid)
     if city_key != "DEMO":
-        bundle = _city_timeseries_bundle(city_key, norm_sid)
-        lead_int = int(lead)
-        if lead_int in bundle:
-            return bundle[lead_int]["depth"]
-        nearest = min(bundle.keys(), key=lambda l: abs(l - lead_int))
-        return bundle[nearest]["depth"]
+        return get_city_lead_snapshot(city_key, norm_sid, int(lead))["depth"]
 
     lead_clamped = max(0, min(180, int(lead)))
     path = store.artifact_tif_path(norm_sid, lead_clamped)
@@ -215,48 +237,88 @@ def depth_grid(sid: str, lead: int) -> np.ndarray:
     return _depth_grid_cached(sid, lead, _active_city_key())
 
 
+_ROAD_SAMPLE_LOCK = threading.Lock()
+
+
 @lru_cache(maxsize=4)
 def _road_sample_index(city_key: str) -> tuple[list[dict[str, Any]], list[tuple[np.ndarray, np.ndarray, bool]]]:
     """Precompute raster (row, col) sample indices along each road polyline (~25m spacing)."""
-    rn = _road_network_cached(city_key)
-    segments = rn["segments"]
-    dem, land_mask, gs = load_city_dem_and_mask(city_key)
-    height, width = dem.shape
-    bounds = gs.get("bounds")
-    cell = float(gs.get("cell_size_m", 30.0))
-    xmin = float(bounds[0]) if bounds else 0.0
-    ymax = float(bounds[3]) if bounds else float(height * cell)
+    with _ROAD_SAMPLE_LOCK:
+        rn = _road_network_cached(city_key)
+        segments = rn["segments"]
+        dem, land_mask, gs = load_city_dem_and_mask(city_key)
+        height, width = dem.shape
+        bounds = gs.get("bounds")
+        cell = float(gs.get("cell_size_m", 30.0))
+        xmin = float(bounds[0]) if bounds else 0.0
+        ymax = float(bounds[3]) if bounds else float(height * cell)
 
-    seg_samples: list[tuple[np.ndarray, np.ndarray, bool]] = []
-    for seg in segments:
-        geom = seg.get("geometry") or []
-        rows: list[int] = []
-        cols: list[int] = []
-        for idx in range(len(geom)):
-            x0, y0 = float(geom[idx][0]), float(geom[idx][1])
-            if idx + 1 < len(geom):
-                x1, y1 = float(geom[idx + 1][0]), float(geom[idx + 1][1])
-                dist = math.hypot(x1 - x0, y1 - y0)
-                n_sub = max(1, min(20, int(math.ceil(dist / max(15.0, cell * 0.75)))))
-            else:
-                x1, y1, n_sub = x0, y0, 1
-            for k in range(n_sub + (1 if idx == len(geom) - 1 else 0)):
-                t = k / float(n_sub) if n_sub > 0 else 0.0
-                px = x0 + (x1 - x0) * t
-                py = y0 + (y1 - y0) * t
-                c = int((px - xmin) / cell)
-                r = int((ymax - py) / cell)
-                if 0 <= r < height and 0 <= c < width:
-                    if land_mask[r, c] == 1 and np.isfinite(dem[r, c]):
-                        rows.append(r)
-                        cols.append(c)
-        has_valid = len(rows) > 0
-        seg_samples.append((
-            np.asarray(rows, dtype=np.int32),
-            np.asarray(cols, dtype=np.int32),
-            has_valid,
-        ))
-    return segments, seg_samples
+        seg_samples: list[tuple[np.ndarray, np.ndarray, bool]] = []
+        for seg in segments:
+            geom = seg.get("geometry") or []
+            rows: list[int] = []
+            cols: list[int] = []
+            for idx in range(len(geom)):
+                x0, y0 = float(geom[idx][0]), float(geom[idx][1])
+                if idx + 1 < len(geom):
+                    x1, y1 = float(geom[idx + 1][0]), float(geom[idx + 1][1])
+                    dist = math.hypot(x1 - x0, y1 - y0)
+                    n_sub = max(1, min(20, int(math.ceil(dist / max(15.0, cell * 0.75)))))
+                else:
+                    x1, y1, n_sub = x0, y0, 1
+                for k in range(n_sub + (1 if idx == len(geom) - 1 else 0)):
+                    t = k / float(n_sub) if n_sub > 0 else 0.0
+                    px = x0 + (x1 - x0) * t
+                    py = y0 + (y1 - y0) * t
+                    c = int((px - xmin) / cell)
+                    r = int((ymax - py) / cell)
+                    if 0 <= r < height and 0 <= c < width:
+                        if land_mask[r, c] == 1 and np.isfinite(dem[r, c]):
+                            rows.append(r)
+                            cols.append(c)
+            has_valid = len(rows) > 0
+            seg_samples.append((
+                np.asarray(rows, dtype=np.int32),
+                np.asarray(cols, dtype=np.int32),
+                has_valid,
+            ))
+        return segments, seg_samples
+
+
+@lru_cache(maxsize=4)
+def _road_sample_packed(city_key: str) -> dict[str, Any]:
+    """Pack per-road sample coordinates into contiguous arrays for vectorized NumPy reduceat."""
+    segments, seg_samples = _road_sample_index(city_key)
+    _, land_mask, _ = load_city_dem_and_mask(city_key)
+    width = int(land_mask.shape[1])
+
+    pix_chunks: list[np.ndarray] = []
+    valid_indices: list[int] = []
+    unknown_indices: list[int] = []
+    starts: list[int] = []
+    counts: list[int] = []
+    offset = 0
+
+    for idx, (rows, cols, has_valid) in enumerate(seg_samples):
+        if has_valid and len(rows) > 0:
+            pix_chunks.append(rows * width + cols)
+            starts.append(offset)
+            cnt = int(len(rows))
+            counts.append(cnt)
+            offset += cnt
+            valid_indices.append(idx)
+        else:
+            unknown_indices.append(idx)
+
+    flat_pix = np.concatenate(pix_chunks).astype(np.int32) if pix_chunks else np.empty(0, dtype=np.int32)
+    return {
+        "segments": segments,
+        "flat_pix": flat_pix,
+        "starts": np.asarray(starts, dtype=np.int32),
+        "counts": np.asarray(counts, dtype=np.float32),
+        "valid_indices": valid_indices,
+        "unknown_indices": unknown_indices,
+    }
 
 
 def _compute_city_lead_impacts(
@@ -268,69 +330,123 @@ def _compute_city_lead_impacts(
     v_arr: np.ndarray,
     prev_depth_arr: np.ndarray | None,
 ) -> dict[str, dict[str, Any]]:
-    """Sample actual 2D flood depths and velocity D*V across every real city road corridor."""
-    segments, seg_samples = _road_sample_index(city_key)
-    speed_grid = np.hypot(u_arr, v_arr)
+    """Sample actual 2D flood depths and velocity D*V across every real city road corridor (vectorized)."""
+    packed = _road_sample_packed(city_key)
+    segments = packed["segments"]
+    flat_pix = packed["flat_pix"]
+    starts = packed["starts"]
+    counts = packed["counts"]
+    valid_indices = packed["valid_indices"]
+    unknown_indices = packed["unknown_indices"]
     env = CITY_HYDRAULIC_ENVS.get(city_key.upper(), CITY_HYDRAULIC_ENVS["MUMBAI"])
+    cause_suffix = f" ({env.boundary_label}; synthetic design forcing)" if not env.hydraulic_network_ready else ""
 
     imp_dict: dict[str, dict[str, Any]] = {}
-    for seg, (rows, cols, has_valid) in zip(segments, seg_samples):
-        rid = seg["road_id"]
-        if not has_valid:
-            # Conservative Phase 6 rule: uncovered/unmasked road MUST NOT be marked safe
-            haz = evaluate_segment_hazard(None, 0.0, has_valid_data=False)
+
+    if unknown_indices:
+        unk_haz = evaluate_segment_hazard(None, 0.0, has_valid_data=False)
+        for seg_idx in unknown_indices:
+            rid = segments[seg_idx]["road_id"]
             imp_dict[rid] = {
                 "road_id": rid,
                 "scenario_id": sid,
                 "lead_minutes": lead,
-                "classification": haz["classification"],
-                "passability": haz["passability"],
+                "classification": unk_haz["classification"],
+                "passability": unk_haz["passability"],
                 "max_depth_m": None,
                 "mean_depth_m": None,
                 "max_velocity_ms": None,
                 "max_dv_m2s": None,
-                "hazard_score": haz["hazard_score"],
-                "hazard_level": haz["hazard_level"],
+                "hazard_score": unk_haz["hazard_score"],
+                "hazard_level": unk_haz["hazard_level"],
                 "flood_trend": "UNKNOWN",
                 "data_coverage": "MISSING_OR_MASKED",
-                "blockage_cause": haz["reason"],
+                "blockage_cause": unk_haz["reason"],
                 "impacted_fraction": 1.0,
                 "flooded_length_m": 0.0,
                 "is_passable": False,
                 "effective_speed_kmh": 0.0,
             }
-            continue
 
-        d_vals = depth_arr[rows, cols]
-        v_vals = speed_grid[rows, cols]
-        dv_vals = d_vals * v_vals
+    if flat_pix.size == 0 or starts.size == 0:
+        return imp_dict
 
-        max_d = float(np.max(d_vals))
-        mean_d = float(np.mean(d_vals))
-        max_v = float(np.max(v_vals))
-        max_dv = float(np.max(dv_vals))
-        impacted_frac = float(np.mean(d_vals > 0.05))
+    d_flat = depth_arr.ravel()
+    u_flat = u_arr.ravel()
+    v_flat = v_arr.ravel()
 
-        haz = evaluate_segment_hazard(max_d, max_v, has_valid_data=True, vehicle_profile="LIGHT_VEHICLE")
+    d_pts = d_flat[flat_pix]
+    v_pts = np.hypot(u_flat[flat_pix], v_flat[flat_pix])
+    dv_pts = d_pts * v_pts
+    wet_pts = (d_pts > 0.05).astype(np.float32)
+
+    max_d_arr = np.maximum.reduceat(d_pts, starts)
+    mean_d_arr = np.add.reduceat(d_pts, starts) / counts
+    max_v_arr = np.maximum.reduceat(v_pts, starts)
+    max_dv_arr = np.maximum.reduceat(dv_pts, starts)
+    imp_frac_arr = np.add.reduceat(wet_pts, starts) / counts
+    prev_max_arr = (
+        np.maximum.reduceat(prev_depth_arr.ravel()[flat_pix], starts)
+        if prev_depth_arr is not None
+        else None
+    )
+
+    # Convert to plain Python lists once to minimize per-element boxing inside the dict-building loop
+    max_d_list = np.round(max_d_arr, 4).tolist()
+    mean_d_list = np.round(mean_d_arr, 4).tolist()
+    max_v_list = np.round(max_v_arr, 3).tolist()
+    max_dv_list = np.round(max_dv_arr, 4).tolist()
+    imp_frac_list = np.round(imp_frac_arr, 3).tolist()
+    raw_max_d = max_d_arr.tolist()
+    raw_max_v = max_v_arr.tolist()
+    raw_cnts = [int(c) for c in counts.tolist()]
+    prev_raw = prev_max_arr.tolist() if prev_max_arr is not None else None
+
+    for j, seg_idx in enumerate(valid_indices):
+        seg = segments[seg_idx]
+        rid = seg["road_id"]
+        max_d = raw_max_d[j]
+        max_v = raw_max_v[j]
+        cnt = raw_cnts[j]
+        base_spd = float(seg.get("baseline_speed_kmh", 35.0))
+        seg_len = float(seg.get("length_m", 100.0))
 
         trend = "STABLE"
-        if prev_depth_arr is not None:
-            prev_max = float(np.max(prev_depth_arr[rows, cols]))
-            delta = max_d - prev_max
+        if prev_raw is not None:
+            delta = max_d - prev_raw[j]
             if delta > 0.005:
                 trend = "RISING"
             elif delta < -0.005:
                 trend = "RECEDING"
 
+        if max_d <= 0.05 and (max_d * max_v) <= 0.21:
+            imp_dict[rid] = {
+                "road_id": rid,
+                "scenario_id": sid,
+                "lead_minutes": lead,
+                "classification": "DRY",
+                "passability": "PASSABLE",
+                "max_depth_m": max_d_list[j],
+                "mean_depth_m": mean_d_list[j],
+                "max_velocity_ms": max_v_list[j],
+                "max_dv_m2s": max_dv_list[j],
+                "hazard_score": 0.0,
+                "hazard_level": "CLEAR",
+                "flood_trend": trend,
+                "data_coverage": f"{cnt}/{cnt} grid cells sampled",
+                "blockage_cause": None,
+                "impacted_fraction": imp_frac_list[j],
+                "flooded_length_m": round(seg_len * imp_frac_list[j], 1),
+                "is_passable": True,
+                "effective_speed_kmh": round(base_spd, 1),
+            }
+            continue
+
+        haz = evaluate_segment_hazard(max_d, max_v, has_valid_data=True, vehicle_profile="LIGHT_VEHICLE")
         cause = None
         if not haz["is_passable"] or haz["classification"] in ("CAUTION", "HIGH_IMPACT"):
-            if not env.hydraulic_network_ready:
-                cause = f"{haz['reason']} ({env.boundary_label}; synthetic design forcing)"
-            else:
-                cause = haz["reason"]
-
-        base_spd = float(seg.get("baseline_speed_kmh", 35.0))
-        eff_spd = round(base_spd * haz["speed_factor"], 1)
+            cause = f"{haz['reason']}{cause_suffix}"
+        ifrac = imp_frac_list[j]
 
         imp_dict[rid] = {
             "road_id": rid,
@@ -338,36 +454,35 @@ def _compute_city_lead_impacts(
             "lead_minutes": lead,
             "classification": haz["classification"],
             "passability": haz["passability"],
-            "max_depth_m": round(max_d, 4),
-            "mean_depth_m": round(mean_d, 4),
-            "max_velocity_ms": round(max_v, 3),
-            "max_dv_m2s": round(max_dv, 4),
+            "max_depth_m": max_d_list[j],
+            "mean_depth_m": mean_d_list[j],
+            "max_velocity_ms": max_v_list[j],
+            "max_dv_m2s": max_dv_list[j],
             "hazard_score": haz["hazard_score"],
             "hazard_level": haz["hazard_level"],
             "flood_trend": trend,
-            "data_coverage": f"{len(rows)}/{len(rows)} grid cells sampled",
+            "data_coverage": f"{cnt}/{cnt} grid cells sampled",
             "blockage_cause": cause,
-            "impacted_fraction": round(impacted_frac, 3),
-            "flooded_length_m": round(float(seg.get("length_m", 100.0)) * impacted_frac, 1),
+            "impacted_fraction": ifrac,
+            "flooded_length_m": round(seg_len * ifrac, 1),
             "is_passable": haz["is_passable"],
-            "effective_speed_kmh": eff_spd,
+            "effective_speed_kmh": round(base_spd * haz["speed_factor"], 1),
         }
 
     return imp_dict
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=16)
 def _city_lead_impacts_cached(city_key: str, sid: str, lead: int) -> dict[str, Any]:
     """Lazily compute road impacts for one (city, scenario, lead) from actual 2D SWE frames."""
     norm_sid = resolve_scenario_id(sid)
-    bundle = _city_timeseries_bundle(city_key, norm_sid)
-    snap = bundle.get(lead) or bundle[min(bundle.keys(), key=lambda l: abs(l - lead))]
-    prev_lead = max(0, lead - 5)
-    prev_d = bundle[prev_lead]["depth"] if lead > 0 and prev_lead in bundle else None
+    snap = get_city_lead_snapshot(city_key, norm_sid, int(lead))
+    prev_lead = max(0, int(lead) - 5)
+    prev_d = get_city_lead_snapshot(city_key, norm_sid, prev_lead)["depth"] if int(lead) > 0 else None
     return _compute_city_lead_impacts(
         city_key=city_key,
         sid=norm_sid,
-        lead=lead,
+        lead=int(lead),
         depth_arr=snap["depth"],
         u_arr=snap["u"],
         v_arr=snap["v"],
@@ -375,7 +490,7 @@ def _city_lead_impacts_cached(city_key: str, sid: str, lead: int) -> dict[str, A
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=2)
 def _impact_index_cached(sid: str, city_key: str) -> dict[int, dict[str, Any]]:
     """Full per-scenario road-impact index sampled from actual 2D SWE solver frames."""
     norm_sid = resolve_scenario_id(sid)
@@ -534,9 +649,9 @@ def frame(sid: str, lead: int) -> dict[str, Any]:
         _, land_mask, _ = load_city_dem_and_mask(city_key)
         valid_cells = land_mask == 1
         land_depths = grid[valid_cells]
-        mb = get_mass_balance(norm_sid, lead, active_upper)
-        u_arr, v_arr = get_velocity_grids(norm_sid, lead, active_upper)
-        vel_mag = np.hypot(u_arr, v_arr)
+        snap_hyd = get_city_lead_snapshot(city_key, norm_sid, lead)
+        mb = dict(snap_hyd.get("mass_balance", {}))
+        u_arr, v_arr = snap_hyd["u"], snap_hyd["v"]
         specs = get_city_scenarios(active_upper)
         spec = specs[norm_sid]
         env = CITY_HYDRAULIC_ENVS[active_upper]
@@ -548,7 +663,12 @@ def frame(sid: str, lead: int) -> dict[str, Any]:
         outflow_cum = float(mb.get("total_boundary_outflow_m3", 0.0))
         elapsed_s = max(1.0, float(mb.get("final_sim_time_s", lead * 60)))
         outfall_q = (abs(drain_ex) + outflow_cum) / elapsed_s if lead > 0 else 0.0
-        max_vel = float(np.max(vel_mag[valid_cells])) if np.any(valid_cells) else 0.0
+        if np.any(valid_cells):
+            u_v = u_arr[valid_cells]
+            v_v = v_arr[valid_cells]
+            max_vel = float(np.sqrt(np.max(u_v * u_v + v_v * v_v)))
+        else:
+            max_vel = 0.0
 
         counts = rm["impact_counts"]
         surcharged_est = counts.get("IMPASSABLE", 0) + counts.get("HIGH_IMPACT", 0)
@@ -643,7 +763,7 @@ def frame(sid: str, lead: int) -> dict[str, Any]:
         }
         labels = ["SYNTHETIC", "SIMULATED", "PROVISIONAL", "NOT FOR OPERATIONAL USE"]
 
-    depth_flat = [round(float(v), 4) for v in grid.reshape(-1)]
+    depth_flat = np.round(grid.astype(np.float64, copy=False), 4).ravel().tolist()
 
     return {
         "scenario_id": norm_sid,
@@ -702,7 +822,7 @@ def rainfall_summary(sid: str, lead: int) -> dict[str, Any]:
     }
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=16)
 def _rainfall_grid_cached(sid: str, lead: int, city_key: str) -> dict[str, Any]:
     """Spatially & temporally consistent rainfall forcing field (mm/h) matching the solver input."""
     norm_sid = resolve_scenario_id(sid)

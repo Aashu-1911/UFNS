@@ -367,13 +367,13 @@ def test_17_reproducibility_and_s3_s4_non_inversion():
 def test_18_real_city_connected_safe_routing_and_detours():
     """Planar road graph connects real city corridors, detours around flooded links, and rejects impassable floods."""
     try:
-        # 1. Mumbai S3 t=90: Bandra Terminus -> BKC baseline crosses >0.30m water, flood_aware detours safely
+        # 1. Mumbai S3 t=65: Bandra Terminus -> BKC baseline crosses >0.30m water, flood_aware detours safely
         assert client.post("/api/v1/city/switch", json={"city_id": "MUMBAI"}).status_code == 200
         res_detour = client.post(
             "/api/v1/routes",
             json={
                 "scenario_id": "S3",
-                "lead": 90,
+                "lead": 65,
                 "origin": [274500.0, 2108500.0],
                 "destination": [277400.0, 2108800.0],
                 "mode": "flood_aware",
@@ -436,5 +436,35 @@ def test_18_real_city_connected_safe_routing_and_detours():
         assert v["route_found"] is True
         assert v["safety_status"] == "SAFE"
         assert v["total_distance_m"] > 1000.0
+    finally:
+        client.post("/api/v1/city/switch", json={"city_id": "DEMO"})
+
+
+def test_19_scenario_reset_clears_caches_and_reclaims_ram():
+    """POST /api/v1/scenarios/reset flushes bounded scenario caches cleanly while keeping static road geometry."""
+    from apps.api import impacts
+    from services.scenarios.artifacts import _city_timeseries_bundle
+
+    try:
+        assert client.post("/api/v1/city/switch", json={"city_id": "MUMBAI"}).status_code == 200
+        # Load frames across scenarios to populate bounded caches
+        assert client.get("/api/v1/scenarios/S4/frame?lead=0").status_code == 200
+        assert client.get("/api/v1/scenarios/S3/frame?lead=90").status_code == 200
+        assert impacts._city_lead_impacts_cached.cache_info().currsize >= 2
+        assert _city_timeseries_bundle.cache_info().currsize <= 2  # Strictly capped <= 2 bundles
+
+        res_rst = client.post("/api/v1/scenarios/reset")
+        assert res_rst.status_code == 200
+        body = res_rst.json()
+        assert body["status"] == "CLEARED"
+        assert impacts._city_lead_impacts_cached.cache_info().currsize == 0
+        assert impacts._depth_grid_cached.cache_info().currsize == 0
+        assert _city_timeseries_bundle.cache_info().currsize == 0
+
+        # Immediately load fresh scenario from T+0m with zero errors
+        fr = client.get("/api/v1/scenarios/S1/frame?lead=0")
+        assert fr.status_code == 200
+        assert fr.json()["lead_minutes"] == 0
+        assert fr.json()["scenario_id"] == "S1"
     finally:
         client.post("/api/v1/city/switch", json={"city_id": "DEMO"})

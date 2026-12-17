@@ -6,7 +6,10 @@ import {
   CriticalAssetItem,
   RoadImpact,
   RoadSegment,
+  MetricsSummary,
 } from '../types';
+import { GridMeta } from '../gl/coords';
+import { sampleHotspotDepthCm, summarizeRoadImpacts } from '../utils/floodSummary';
 import {
   Waves,
   Droplets,
@@ -53,6 +56,9 @@ interface SidebarTabsProps {
   criticalAssets: CriticalAssetItem[];
   roads?: RoadSegment[];
   roadImpacts?: Record<string, RoadImpact>;
+  depthGrid?: Float32Array | null;
+  gridMeta?: GridMeta | null;
+  metrics?: MetricsSummary | null;
   activeCity?: string;
   focusedLocation?: { x: number; y: number; zoom?: number; name?: string } | null;
   onFocusLocation?: (x: number, y: number, zoom?: number, name?: string) => void;
@@ -78,6 +84,9 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
   onCalculateRoute,
   roads = [],
   roadImpacts = {},
+  depthGrid = null,
+  gridMeta = null,
+  metrics = null,
   activeCity = 'MUMBAI',
   focusedLocation,
   onFocusLocation,
@@ -116,24 +125,9 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
 
   const isMumbai = activeCity !== 'VIJAYAWADA';
 
-  // Derive real sampled depth & status near key city landmarks (zero synthetic multiplier guesswork)
-  const sampleCoordDepthCm = (utm: [number, number]): number => {
-    let maxM = 0.0;
-    for (const r of roads) {
-      if (!r.geometry || r.geometry.length === 0) continue;
-      const mid = r.geometry[Math.floor(r.geometry.length / 2)];
-      if (Math.abs(mid[0] - utm[0]) < 450 && Math.abs(mid[1] - utm[1]) < 450) {
-        const imp = roadImpacts[r.road_id];
-        if (imp && imp.max_depth_m != null && imp.max_depth_m > maxM) {
-          maxM = imp.max_depth_m;
-        }
-      }
-    }
-    return Math.round(maxM * 100);
-  };
-
+  // Use canonical hotspot sampler shared with MapView canvas markers
   const makeHotspot = (id: string, name: string, zone: string, cause: string, coords: [number, number]): HotspotItem => {
-    const depth_cm = sampleCoordDepthCm(coords);
+    const depth_cm = sampleHotspotDepthCm(coords, depthGrid, gridMeta, roads, roadImpacts);
     return {
       id,
       name,
@@ -150,8 +144,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
     makeHotspot('H2', "Gandhi Market, King's Circle", 'F/North Ward (Matunga Central)', 'Rail culvert constriction and arterial depression ponding.', [276600.0, 2105100.0]),
     makeHotspot('H3', 'Milan Subway Underpass', 'H/West Ward (Santacruz)', 'Low-elevation railway underpass catchment concentration.', [272600.0, 2110200.0]),
     makeHotspot('H4', 'Andheri Subway & SV Road Link', 'K/West Ward (Andheri)', 'Urban surface runoff bottleneck at underpass approach.', [271800.0, 2114100.0]),
-    makeHotspot('H5', 'Dharavi T-Junction & Mithi Corridor', 'G/North Ward (Mahim Creek)', 'Mithi estuary tidal backwater impeding outfall head.', [275100.0, 2106300.0]),
-    makeHotspot('H6', 'Sion Station Railway Culvert', 'F/North Ward (Sion Lowlands)', 'Surcharged low-slope collector drainage zone.', [276900.0, 2105700.0]),
+    makeHotspot('H5', 'Sion Circle & Station Culvert', 'F/North Ward (Sion Lowlands)', 'Surcharged low-slope collector drainage zone.', [276900.0, 2105700.0]),
   ];
 
   const vijayawadaHotspots: HotspotItem[] = [
@@ -163,11 +156,13 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
 
   const activeHotspots = isMumbai ? mumbaiHotspots : vijayawadaHotspots;
 
-  // Road counts from ACTUAL sampled roadImpacts
+  // Canonical road impact counts synced identically with MapView HUD & MetricsBar
   const impactValues = Object.values(roadImpacts);
-  const impassableCount = impactValues.filter((i) => !i.is_passable || i.classification === 'IMPASSABLE' || i.classification === 'HIGH_IMPACT').length;
-  const cautionCount = impactValues.filter((i) => i.is_passable !== false && (i.classification === 'CAUTION' || i.classification === 'LOW_IMPACT')).length;
-  const safeCount = Math.max(0, impactValues.length - impassableCount - cautionCount);
+  const roadSummary = summarizeRoadImpacts(roadImpacts, metrics);
+  const impassableCount = roadSummary.critical;
+  const cautionCount = roadSummary.caution;
+  const safeCount = roadSummary.dry;
+  const unknownCount = roadSummary.unknown;
 
   const roadMap = new Map(roads.map((r) => [r.road_id, r]));
   const allImpactedRoads = impactValues.map((imp) => {
@@ -190,7 +185,9 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
   });
   allImpactedRoads.sort((a, b) => b.depth_cm - a.depth_cm);
 
-  const displayBlockedRoads = allImpactedRoads.filter((r) => r.depth_cm >= 5 || r.classification === 'UNKNOWN_HAZARD').slice(0, 10);
+  const displayBlockedRoads = allImpactedRoads
+    .filter((r) => r.classification === 'IMPASSABLE' || r.classification === 'HIGH_IMPACT' || r.classification === 'CAUTION' || r.depth_cm >= 10)
+    .slice(0, 12);
 
   // Build dynamic Condition Hierarchy directly from real city road segments & impacts
   const classGroups = new Map<string, { total: number; impassable: number; caution: number }>();
@@ -205,7 +202,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
     cur.total += 1;
     const imp = roadImpacts[r.road_id];
     if (imp) {
-      if (!imp.is_passable || imp.classification === 'IMPASSABLE' || imp.classification === 'HIGH_IMPACT') cur.impassable += 1;
+      if (imp.classification === 'IMPASSABLE' || imp.classification === 'HIGH_IMPACT') cur.impassable += 1;
       else if (imp.classification === 'CAUTION' || imp.classification === 'LOW_IMPACT') cur.caution += 1;
     }
     classGroups.set(cat, cur);
@@ -582,7 +579,8 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
               </div>
 
               <div style={{ fontSize: '10px', color: '#94a3b8', lineHeight: 1.4, background: '#020617', padding: '8px', borderRadius: '6px', border: '1px solid #1e293b' }}>
-                💡 <strong>Audusse 2D SWE + Hydrology:</strong> Samples solved surface water depth and flow momentum directly along city OSM polylines under city-specific coastal or riverine boundary heads.
+                💡 <strong>Audusse 2D SWE + Hydrology:</strong> Matches live map &amp; bottom strip counts ({impassableCount} critical, {cautionCount} caution, {safeCount} clear
+                {unknownCount > 0 ? `, plus ${unknownCount} sea-bridge/masked links conservatively excluded from routing` : ''}).
               </div>
             </div>
 
@@ -663,10 +661,11 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                 </span>
               </div>
               <div style={{ fontSize: '9px', color: '#94a3b8', marginTop: '4px', lineHeight: 1.4 }}>
-                {activeScenarioId === 'S4' && '⚠️ Severe 90mm cloudburst combined with blocked outfalls and 4.2m spring high tide. High road closure rate.'}
-                {activeScenarioId === 'S3' && '⚠️ Heavy 90mm rainfall with operational drainage. Underpasses waterlogged, arterial flyovers clear.'}
-                {activeScenarioId === 'S2' && 'Moderate 45mm monsoon showers. Localised ponding in low-lying subways.'}
-                {activeScenarioId === 'S1' && 'Light 20mm rainfall. All major arterial corridors clear and fully passable.'}
+                {(() => {
+                  const s = scenarios.find((sc) => sc.scenario_id === activeScenarioId);
+                  if (!s) return `Scenario ${activeScenarioId} · Peak depth ${(metrics?.peak_depth_m ?? 0).toFixed(2)} m · ${impassableCount} closed road segments.`;
+                  return `${s.title || s.display_name} — ${s.rainfall_total_mm} mm total, ${s.drainage_condition} drainage. At T+${currentLead}m: ${impassableCount} closed, ${cautionCount} caution, ${safeCount} clear.`;
+                })()}
               </div>
             </div>
 
@@ -680,7 +679,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                   <span>1. Current Blocked &amp; Flooded Roads</span>
                 </span>
                 <span style={{ fontSize: '8px', color: '#94a3b8' }}>
-                  {displayBlockedRoads.filter(r => r.depth_cm >= 30).length} Closed
+                  {impassableCount} Closed
                 </span>
               </div>
 
@@ -726,10 +725,20 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                             style={{
                               fontWeight: 800,
                               fontSize: '8px',
-                              color: road.depth_cm >= 30 ? '#fca5a5' : road.depth_cm >= 15 ? '#fde68a' : '#a7f3d0',
+                              color:
+                                road.classification === 'UNKNOWN_HAZARD' ? '#cbd5e1'
+                                : (road.classification === 'IMPASSABLE' || road.classification === 'HIGH_IMPACT' || road.depth_cm >= 30) ? '#fca5a5'
+                                : (road.classification === 'CAUTION' || road.classification === 'LOW_IMPACT' || road.depth_cm >= 5) ? '#fde68a'
+                                : '#a7f3d0',
                             }}
                           >
-                            {road.depth_cm >= 30 ? '⛔ BLOCKED' : road.depth_cm >= 15 ? '⚠️ CAUTION' : '✅ CLEAR'}
+                            {road.classification === 'UNKNOWN_HAZARD'
+                              ? '❔ UNVERIFIED'
+                              : (road.classification === 'IMPASSABLE' || road.classification === 'HIGH_IMPACT' || road.depth_cm >= 30)
+                              ? '⛔ BLOCKED'
+                              : (road.classification === 'CAUTION' || road.classification === 'LOW_IMPACT' || road.depth_cm >= 5)
+                              ? '⚠️ CAUTION'
+                              : '✅ CLEAR'}
                           </span>
                         </td>
                         <td style={{ padding: '6px 8px', textAlign: 'center' }}>

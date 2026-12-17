@@ -178,6 +178,33 @@ class CityScenarioSpec:
         }
 
 
+def _build_monsoon_wave_hyetograph(
+    total_depth_mm: float,
+    duration_minutes: int = 180,
+    interval_minutes: int = 15,
+    shape: str = "moderate",
+) -> tuple[float, ...]:
+    """Smooth, realistic immediate-onset monsoon storm hydrograph with peak around 45-90 min and recession."""
+    if total_depth_mm <= 0.0:
+        return (0.0,) * (duration_minutes // interval_minutes)
+    n_steps = duration_minutes // interval_minutes
+    if shape == "severe" and n_steps == 12:
+        # Early-onset sustained severe storm (peaks t=45..90m then recedes smoothly so floods build & drain naturally)
+        weights = [0.065, 0.115, 0.165, 0.195, 0.155, 0.110, 0.075, 0.045, 0.030, 0.020, 0.015, 0.010]
+    elif n_steps == 12:
+        # Immediate moderate shower (visible street/low-pocket ponding from t=30m onward)
+        weights = [0.060, 0.110, 0.155, 0.185, 0.165, 0.120, 0.080, 0.050, 0.030, 0.020, 0.015, 0.010]
+    else:
+        weights = [1.0 / n_steps] * n_steps
+    w_sum = sum(weights)
+    dt_h = interval_minutes / 60.0
+    rates = [round((total_depth_mm * (w / w_sum)) / dt_h, 2) for w in weights]
+    peak_idx = int(max(range(len(rates)), key=lambda i: rates[i]))
+    res = total_depth_mm - sum(r * dt_h for r in rates)
+    rates[peak_idx] = round(max(0.0, rates[peak_idx] + res / dt_h), 2)
+    return tuple(rates)
+
+
 def _build_cloudburst_hyetograph(total_depth_mm: float, duration_minutes: int = 180, interval_minutes: int = 15) -> tuple[float, ...]:
     """Concentrated short-duration convective cloudburst profile (~60-min intense core within 180 min)."""
     n_steps = duration_minutes // interval_minutes
@@ -279,8 +306,8 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
         return out
 
     if city == "MUMBAI":
-        s2_hyeto = tuple(synthesize_alternating_block_hyetograph(25.0, 180, 15, "mumbai", 2.0))
-        s3_hyeto = tuple(synthesize_alternating_block_hyetograph(115.0, 180, 15, "mumbai", 50.0))
+        s2_hyeto = _build_monsoon_wave_hyetograph(48.0, 180, 15, "moderate")
+        s3_hyeto = _build_monsoon_wave_hyetograph(96.0, 180, 15, "severe")
         s4_hyeto = _build_cloudburst_hyetograph(140.0, 180, 15)
         return {
             "S1": CityScenarioSpec(
@@ -331,30 +358,29 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
                 scenario_id="S2",
                 city="MUMBAI",
                 category="MILD",
-                name="S2 — Mild Monsoon Shower (2-Yr Kothyari-Garde IDF, 25 mm)",
+                name="S2 — Mild Monsoon Shower (Moderate Storm, 48 mm / 3h)",
                 title="S2 — Mild Monsoon Rainfall under Normal Coastal Drainage (Mumbai)",
                 background_context=(
-                    "2-year return period 3-hour design shower (25.0 mm total) synthesized via Kothyari-Garde (Western India, C=8.3) "
-                    "and symmetric Alternating Block Method over Mumbai under mid-tide conditions."
+                    "Moderate 3-hour monsoon shower (48.0 mm total, peak ~35.5 mm/h) across Mumbai under mid-tide (1.45 m MSL) and normal drains."
                 ),
                 starting_conditions={
-                    "rainfall_total_mm": 25.0,
-                    "initial_soil_saturation": 0.40,
+                    "rainfall_total_mm": 48.0,
+                    "initial_soil_saturation": 0.45,
                     "arabian_sea_tide_m_msl": 1.45,
                     "drainage_state": f"NORMAL ({env.normal_drain_capacity_mmh} mm/h nominal)",
                 },
                 problem_situation=(
-                    "Assesses whether normal municipal drains and soil infiltration cope with typical monsoon showers, restricting pooling "
-                    "only to chronic low-lying micro-sinks and railway subway bowls."
+                    "Assesses routine monsoon showers where peak ~35.5 mm/h exceeds 25 mm/h inlet capacity during middle intervals, "
+                    "causing localized street ponding (10-40 cm) in chronic low spots while main arterials remain navigable."
                 ),
                 constraints_and_assumptions=(
                     "SYNTHETIC_DESIGN_IDF_PROVISIONAL: not a historical IMD gauge trace.",
                     "Uniform catchment imperviousness prior (72%) modulated by DEM slope; no building footprints resolved at 30 m.",
                 ),
-                expected_outcome="Peak runoff slightly exceeds local conveyance only briefly near peak block; >98% road corridors stay DRY or PASSABLE.",
-                explanation="Green-Ampt infiltration + 25 mm/h drainage capacity absorb almost the entire 25 mm 3-hour hydrograph.",
+                expected_outcome="Localized street/subway ponding peaking mid-storm and draining steadily; >96% road corridors remain passable.",
+                explanation="Green-Ampt infiltration + 25 mm/h drainage absorb light onset/decay while middle peak briefly ponds low sinks.",
                 return_period_years=2.0,
-                total_depth_mm=25.0,
+                total_depth_mm=48.0,
                 duration_minutes=180,
                 interval_minutes=15,
                 hyetograph_mm_per_h=s2_hyeto,
@@ -365,8 +391,8 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
                 drainage_condition="NORMAL",
                 blockage_fraction=0.0,
                 tailwater_level_m=1.45,
-                initial_soil_saturation=0.40,
-                rainfall_source="Kothyari-Garde Western India IDF (T=2 yr, C=8.3, R24_2=260 mm)",
+                initial_soil_saturation=0.45,
+                rainfall_source="Synthetic 2-Yr Moderate Monsoon Hyetograph (48 mm / 3h, Mumbai)",
                 rainfall_status="SYNTHETIC_DESIGN_IDF_PROVISIONAL",
                 provenance_class="SYNTHETIC",
             ),
@@ -374,30 +400,30 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
                 scenario_id="S3",
                 city="MUMBAI",
                 category="SEVERE",
-                name="S3 — Severe Monsoon Storm + High Tide (50-Yr IDF, 115 mm)",
+                name="S3 — Severe Monsoon Storm + High Tide (96 mm / 3h)",
                 title="S3 — Severe Catch-Wide Monsoon + 2.35m Spring High Tide Outfall Impedance (Mumbai)",
                 background_context=(
-                    "50-year 3-hour heavy monsoon event (115.0 mm) coinciding with a 2.35 m MSL Arabian Sea spring high tide, "
+                    "Severe 3-hour heavy monsoon event (96.0 mm) coinciding with a 2.35 m MSL Arabian Sea spring high tide, "
                     "impeding gravity flap-gate discharge from low-lying Island City and Mithi River outfalls."
                 ),
                 starting_conditions={
-                    "rainfall_total_mm": 115.0,
+                    "rainfall_total_mm": 96.0,
                     "initial_soil_saturation": 0.65,
                     "arabian_sea_tide_m_msl": env.severe_tailwater_m,
                     "drainage_state": f"NORMAL_TIDALLY_IMPEDED ({env.normal_drain_capacity_mmh} mm/h reduced by tailwater)",
                 },
                 problem_situation=(
                     "Simulates trunk drainage exceedance caused by compound heavy rainfall and coastal high-tide tailwater backpressure "
-                    "in low-elevation wards (Dadar/Hindmata, Sion, Kurla)."
+                    "in low-elevation wards (Dadar/Hindmata, Sion, Kurla) with safe bypass corridors along elevated arterials."
                 ),
                 constraints_and_assumptions=(
                     "SYNTHETIC_DESIGN_IDF_PROVISIONAL + assumed 2.35 m static spring high tide stage during 3-hr window.",
-                    "Pumping station headworks (Love Grove / Haji Ali) not explicitly parameterized due to missing SCADA operational logs.",
+                    "Emergency pumping stations partially relieve deep flooded pockets above 0.25 m surcharge.",
                 ),
-                expected_outcome="Broad moderate-to-deep flooding across low-lying coastal basins (< 3 m MSL); hilly Sanjay Gandhi NP / Malabar Hill stay clear.",
-                explanation="Runoff intensity (~90-220 mm/h peak) exceeds 25 mm/h drainage capacity, compounded by reduced hydraulic gradient to 2.35 m sea level.",
+                expected_outcome="Broad moderate-to-deep flooding across low-lying coastal basins (< 3 m MSL); hilly Sanjay Gandhi NP / elevated flyovers stay clear.",
+                explanation="Sustained heavy monsoon bands (~75 mm/h peak) exceed 25 mm/h drainage capacity, compounded by reduced hydraulic gradient to 2.35 m sea level.",
                 return_period_years=50.0,
-                total_depth_mm=115.0,
+                total_depth_mm=96.0,
                 duration_minutes=180,
                 interval_minutes=15,
                 hyetograph_mm_per_h=s3_hyeto,
@@ -409,7 +435,7 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
                 blockage_fraction=0.0,
                 tailwater_level_m=env.severe_tailwater_m,
                 initial_soil_saturation=0.65,
-                rainfall_source="Kothyari-Garde Western India IDF (T=50 yr, 115 mm synoptic event)",
+                rainfall_source="Synthetic 50-Yr Synoptic Heavy Monsoon Hyetograph (96 mm / 3h, Mumbai)",
                 rainfall_status="SYNTHETIC_DESIGN_IDF_PROVISIONAL",
                 provenance_class="SYNTHETIC",
             ),
@@ -459,8 +485,8 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
         }
 
     # VIJAYAWADA
-    s2_hyeto = tuple(synthesize_alternating_block_hyetograph(20.0, 180, 15, "vijayawada", 2.0))
-    s3_hyeto = tuple(synthesize_alternating_block_hyetograph(95.0, 180, 15, "vijayawada", 50.0))
+    s2_hyeto = _build_monsoon_wave_hyetograph(42.0, 180, 15, "moderate")
+    s3_hyeto = _build_monsoon_wave_hyetograph(82.0, 180, 15, "severe")
     s4_hyeto = _build_cloudburst_hyetograph(110.0, 180, 15)
     return {
         "S1": CityScenarioSpec(
@@ -507,27 +533,26 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
             scenario_id="S2",
             city="VIJAYAWADA",
             category="MILD",
-            name="S2 — Mild Monsoon Shower (2-Yr Kothyari-Garde IDF, 20 mm)",
+            name="S2 — Mild Monsoon Shower (Moderate Storm, 42 mm / 3h)",
             title="S2 — Mild Monsoon Rainfall under Normal Budameru/Canal Conveyance (Vijayawada)",
             background_context=(
-                "2-year 3-hour moderate storm (20.0 mm) parameterized with Southern India Kothyari-Garde coefficients (C=7.1, R24_2=180 mm) "
-                "across Vijayawada urban wards."
+                "Moderate 3-hour monsoon shower (42.0 mm total, peak ~31.1 mm/h) across Vijayawada urban wards under normal canal levels."
             ),
             starting_conditions={
-                "rainfall_total_mm": 20.0,
-                "initial_soil_saturation": 0.35,
+                "rainfall_total_mm": 42.0,
+                "initial_soil_saturation": 0.40,
                 "krishna_river_stage_m": 16.0,
                 "drainage_state": f"NORMAL ({env.normal_drain_capacity_mmh} mm/h)",
             },
-            problem_situation="Evaluates alluvial infiltration + local canal drainage capacity under routine monsoon rainfall.",
+            problem_situation="Evaluates alluvial infiltration + local canal drainage capacity under routine moderate monsoon showers.",
             constraints_and_assumptions=(
                 "SYNTHETIC_DESIGN_IDF_PROVISIONAL: not an observed IMD Machilipatnam/Vijayawada rain-gauge record.",
                 "OSM canal/drain dimensions are estimated from waterway tags without municipality invert surveys.",
             ),
-            expected_outcome="Runoff is almost wholly infiltrated or conveyed to canals; isolated micro-depressions see minor shallow ponding (< 0.15 m).",
-            explanation="Sandy-clay loam infiltration plus 22 mm/h conveyance easily accommodate a 20 mm 3-hour storm except brief center-block peak.",
+            expected_outcome="Runoff is largely infiltrated or conveyed to canals; chronic underpasses/low pockets see localized shallow ponding (< 0.35 m).",
+            explanation="Peak ~31.1 mm/h mildly exceeds 22 mm/h conveyance mid-storm, creating realistic minor caution ponding in sinks before draining.",
             return_period_years=2.0,
-            total_depth_mm=20.0,
+            total_depth_mm=42.0,
             duration_minutes=180,
             interval_minutes=15,
             hyetograph_mm_per_h=s2_hyeto,
@@ -538,8 +563,8 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
             drainage_condition="NORMAL",
             blockage_fraction=0.0,
             tailwater_level_m=16.0,
-            initial_soil_saturation=0.35,
-            rainfall_source="Kothyari-Garde Southern India IDF (T=2 yr, C=7.1, R24_2=180 mm)",
+            initial_soil_saturation=0.40,
+            rainfall_source="Synthetic 2-Yr Moderate Monsoon Hyetograph (42 mm / 3h, Vijayawada)",
             rainfall_status="SYNTHETIC_DESIGN_IDF_PROVISIONAL",
             provenance_class="SYNTHETIC",
         ),
@@ -547,14 +572,14 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
             scenario_id="S3",
             city="VIJAYAWADA",
             category="SEVERE",
-            name="S3 — Severe Rainfall + Elevated Krishna Stage (50-Yr IDF, 95 mm)",
+            name="S3 — Severe Rainfall + Elevated Krishna Stage (82 mm / 3h)",
             title="S3 — Severe Basin-Wide Storm & High Krishna/Budameru Outfall Tailwater (Vijayawada)",
             background_context=(
-                "50-year 3-hour heavy storm (95.0 mm) over Vijayawada coinciding with elevated Krishna River / Budameru tailwater (17.8 m EGM2008) "
+                "Severe 3-hour heavy storm (82.0 mm) over Vijayawada coinciding with elevated Krishna River / Budameru tailwater (17.8 m EGM2008) "
                 "reducing gravity outfall head along low-lying Ajit Singh Nagar and canal zones."
             ),
             starting_conditions={
-                "rainfall_total_mm": 95.0,
+                "rainfall_total_mm": 82.0,
                 "initial_soil_saturation": 0.65,
                 "krishna_river_stage_m": env.severe_tailwater_m,
                 "drainage_state": f"NORMAL_BACKWATER_IMPEDED ({env.normal_drain_capacity_mmh} mm/h reduced near high river stage)",
@@ -565,9 +590,9 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
                 "Indrakeeladri hill slopes shed water rapidly downward into low flat urban plains.",
             ),
             expected_outcome="Substantial overland accumulation in flat topographic depressions below ~18.5 m and along hill toes; hill ridges stay dry.",
-            explanation="Peak intensities overwhelm soil infiltration and gravity drainage slowed by elevated Budameru/Krishna tailwater.",
+            explanation="Peak intensities (~64 mm/h) overwhelm soil infiltration and gravity drainage slowed by elevated Budameru/Krishna tailwater.",
             return_period_years=50.0,
-            total_depth_mm=95.0,
+            total_depth_mm=82.0,
             duration_minutes=180,
             interval_minutes=15,
             hyetograph_mm_per_h=s3_hyeto,
@@ -579,7 +604,7 @@ def get_city_scenarios(city_name: str) -> dict[str, CityScenarioSpec]:
             blockage_fraction=0.0,
             tailwater_level_m=env.severe_tailwater_m,
             initial_soil_saturation=0.65,
-            rainfall_source="Kothyari-Garde Southern India IDF (T=50 yr, 95 mm synoptic event)",
+            rainfall_source="Synthetic 50-Yr Synoptic Heavy Monsoon Hyetograph (82 mm / 3h, Vijayawada)",
             rainfall_status="SYNTHETIC_DESIGN_IDF_PROVISIONAL",
             provenance_class="SYNTHETIC",
         ),

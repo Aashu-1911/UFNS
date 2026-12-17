@@ -398,11 +398,24 @@ export const FloatingDrawer: React.FC<FloatingDrawerProps> = ({
               {activeRoute && (
                 <div className="glass-card animate-fade-in" style={{ padding: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: '11px', fontWeight: 800, color: '#34d399' }}>Route Found</span>
-                    <span style={{ fontSize: '9px', color: '#94a3b8' }}>Distance: {(activeRoute.total_distance_m / 1000).toFixed(2)} km</span>
+                    <span style={{ fontSize: '11px', fontWeight: 800, color: activeRoute.route_found ? '#34d399' : '#f87171' }}>
+                      {activeRoute.route_found ? 'Route Found' : 'No Safe Route'}
+                    </span>
+                    <span style={{ fontSize: '9px', color: '#94a3b8' }}>
+                      Distance: {activeRoute.route_found ? `${(activeRoute.total_distance_m / 1000).toFixed(2)} km` : '—'}
+                    </span>
                   </div>
                   <div style={{ fontSize: '9px', color: '#cbd5e1' }}>
-                    ETA: <strong>{(activeRoute.estimated_travel_time_min).toFixed(1)} mins</strong> · Max Hazard Depth: <strong style={{ color: activeRoute.max_encountered_depth_m > 0.3 ? '#f43f5e' : '#34d399' }}>{activeRoute.max_encountered_depth_m.toFixed(2)}m</strong>
+                    {activeRoute.route_found ? (
+                      <>
+                        ETA: <strong>{activeRoute.estimated_travel_time_min.toFixed(1)} mins</strong> · Max Hazard Depth:{' '}
+                        <strong style={{ color: (activeRoute.max_encountered_depth_m ?? 0) > 0.3 ? '#f43f5e' : '#34d399' }}>
+                          {(activeRoute.max_encountered_depth_m ?? 0).toFixed(2)}m
+                        </strong>
+                      </>
+                    ) : (
+                      <span>{activeRoute.itinerary?.[0] || 'No passable corridor under current flood threshold.'}</span>
+                    )}
                   </div>
                 </div>
               )}

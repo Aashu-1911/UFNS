@@ -49,7 +49,7 @@ interface SidebarTabsProps {
   currentLead: number;
   telemetry: LiveTelemetry | null;
   activeRoute: RouteResponse | null;
-  onCalculateRoute: (origin: [number, number], destination: [number, number], mode: string, vehicleProfile?: string) => void;
+  onCalculateRoute: (origin: [number, number], destination: [number, number], mode: string, vehicleProfile?: string) => void | Promise<RouteResponse | null>;
   criticalAssets: CriticalAssetItem[];
   roads?: RoadSegment[];
   roadImpacts?: Record<string, RoadImpact>;
@@ -223,8 +223,8 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
 
   const activePipelines: PipelineDetail[] = [];
 
-  // 1-Click Evacuation & Transit Presets
-  const evacuationPresets = [
+  // 1-Click Evacuation & Transit Presets (city-aware!)
+  const mumbaiPresets = [
     {
       title: '🚨 Dadar TT → KEM Hospital',
       sub: 'Critical Medical Bypass Route',
@@ -255,16 +255,53 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
     },
   ];
 
-  // Preset routing landmarks
+  const vijayawadaPresets = [
+    {
+      title: '🚑 PNBS Station → GGH Hospital',
+      sub: 'Central Transit to General Hospital',
+      origin: [462400.0, 1825200.0] as [number, number],
+      dest: [463200.0, 1826400.0] as [number, number],
+      vehicle: 'HEAVY_RESCUE',
+    },
+    {
+      title: '🏕️ Old City Canal → Cyclone Shelter',
+      sub: 'Canal Embankment to High-Ground Shelter',
+      origin: [461200.0, 1824100.0] as [number, number],
+      dest: [464100.0, 1826100.0] as [number, number],
+      vehicle: 'LIGHT_VEHICLE',
+    },
+    {
+      title: '🚗 PNBS → Benz Circle Hub',
+      sub: 'Primary MG Road Arterial Bypass',
+      origin: [462400.0, 1825200.0] as [number, number],
+      dest: [465800.0, 1827200.0] as [number, number],
+      vehicle: 'LIGHT_VEHICLE',
+    },
+    {
+      title: '🏥 Barrage Command → GGH Hospital',
+      sub: 'Prakasam Riverfront Evacuation Link',
+      origin: [460800.0, 1824300.0] as [number, number],
+      dest: [463200.0, 1826400.0] as [number, number],
+      vehicle: 'LIGHT_VEHICLE',
+    },
+  ];
+
+  const evacuationPresets = isMumbai ? mumbaiPresets : vijayawadaPresets;
+
+  // Preset routing landmarks (matching all preset origins/destinations & civic shelters)
   const mumbaiLandmarks = [
     { name: '🚉 Bandra Terminus Railway Station', coord: [274500.0, 2108500.0] as [number, number] },
     { name: '🏢 BKC Financial Hub & Commercial District', coord: [277400.0, 2108800.0] as [number, number] },
     { name: '🏥 Dr. R.N. Cooper Municipal Hospital (Juhu)', coord: [271600.0, 2111200.0] as [number, number] },
+    { name: '🏥 KEM Hospital (Parel)', coord: [274800.0, 2102100.0] as [number, number] },
     { name: '🏥 Lilavati Hospital & Research Centre (Bandra)', coord: [272800.0, 2107400.0] as [number, number] },
     { name: '🏕️ Sion Municipal High-Ground Relief Shelter', coord: [276800.0, 2105900.0] as [number, number] },
     { name: '🛡️ NDRF 8th Battalion Flood Rescue Depot', coord: [274100.0, 2117500.0] as [number, number] },
-    { name: '🚇 BKC Metro-3 Underground Station', coord: [276900.0, 2108200.0] as [number, number] },
     { name: '📍 Dadar TT Circle Junction', coord: [275800.0, 2103900.0] as [number, number] },
+    { name: '📍 Andheri Subway & SV Road', coord: [271800.0, 2114100.0] as [number, number] },
+    { name: '📍 Western Express Hwy Flyover (Andheri East)', coord: [273100.0, 2113900.0] as [number, number] },
+    { name: '📍 Milan Subway Underpass (Santacruz)', coord: [272600.0, 2110200.0] as [number, number] },
+    { name: "📍 King's Circle / Gandhi Market (Matunga)", coord: [276600.0, 2105100.0] as [number, number] },
   ];
 
   const vijayawadaLandmarks = [
@@ -272,10 +309,17 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
     { name: '🏥 New Government General Hospital (GGH)', coord: [463200.0, 1826400.0] as [number, number] },
     { name: '🏢 Benz Circle Commercial Hub', coord: [465800.0, 1827200.0] as [number, number] },
     { name: '🏕️ Vijayawada Municipal Cyclone Shelter', coord: [464100.0, 1826100.0] as [number, number] },
+    { name: '📍 Old City Canal Embankment', coord: [461200.0, 1824100.0] as [number, number] },
     { name: '🌊 Krishna River Barrage Command Center', coord: [460800.0, 1824300.0] as [number, number] },
   ];
 
   const activeLandmarks = isMumbai ? mumbaiLandmarks : vijayawadaLandmarks;
+  const findLandmarkIdx = (pt: [number, number]) => {
+    const idx = activeLandmarks.findIndex(
+      (lm) => Math.abs(lm.coord[0] - pt[0]) < 25 && Math.abs(lm.coord[1] - pt[1]) < 25
+    );
+    return idx >= 0 ? String(idx) : 'custom';
+  };
 
   return (
     <aside
@@ -943,14 +987,17 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                 </span>
               </div>
 
-              {/* Mode Selection: Vehicle Type */}
+              {/* Mode Selection: Vehicle Type (aligned with B13 / Cox & Smith D*V stability limits) */}
               <div style={{ marginBottom: '10px' }}>
                 <label style={{ fontSize: '9px', color: '#94a3b8', display: 'block', marginBottom: '4px', fontWeight: 700 }}>
                   VEHICLE CLEARANCE PROFILE
                 </label>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '4px' }}>
                   <button
-                    onClick={() => setVehicleProfile('LIGHT_VEHICLE')}
+                    onClick={() => {
+                      setVehicleProfile('LIGHT_VEHICLE');
+                      if (activeRoute) onCalculateRoute(originCoord, destCoord, routeMode, 'LIGHT_VEHICLE');
+                    }}
                     style={{
                       background: vehicleProfile === 'LIGHT_VEHICLE' ? '#0284c7' : '#0f172a',
                       color: vehicleProfile === 'LIGHT_VEHICLE' ? '#fff' : '#94a3b8',
@@ -968,11 +1015,14 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                   >
                     <Car size={13} />
                     <span>🚗 Car / Bike</span>
-                    <span style={{ fontSize: '7px', opacity: 0.8 }}>Max 15 cm</span>
+                    <span style={{ fontSize: '7px', opacity: 0.85 }}>Max 30 cm · Caution &gt;15</span>
                   </button>
 
                   <button
-                    onClick={() => setVehicleProfile('PEDESTRIAN')}
+                    onClick={() => {
+                      setVehicleProfile('PEDESTRIAN');
+                      if (activeRoute) onCalculateRoute(originCoord, destCoord, routeMode, 'PEDESTRIAN');
+                    }}
                     style={{
                       background: vehicleProfile === 'PEDESTRIAN' ? '#0284c7' : '#0f172a',
                       color: vehicleProfile === 'PEDESTRIAN' ? '#fff' : '#94a3b8',
@@ -990,11 +1040,14 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                   >
                     <Footprints size={13} />
                     <span>🚶 Walking</span>
-                    <span style={{ fontSize: '7px', opacity: 0.8 }}>Max 10 cm</span>
+                    <span style={{ fontSize: '7px', opacity: 0.85 }}>Max 25 cm · Caution &gt;10</span>
                   </button>
 
                   <button
-                    onClick={() => setVehicleProfile('HEAVY_RESCUE')}
+                    onClick={() => {
+                      setVehicleProfile('HEAVY_RESCUE');
+                      if (activeRoute) onCalculateRoute(originCoord, destCoord, routeMode, 'HEAVY_RESCUE');
+                    }}
                     style={{
                       background: vehicleProfile === 'HEAVY_RESCUE' ? '#0284c7' : '#0f172a',
                       color: vehicleProfile === 'HEAVY_RESCUE' ? '#fff' : '#94a3b8',
@@ -1012,7 +1065,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                   >
                     <ShieldAlert size={13} />
                     <span>🚑 Emergency</span>
-                    <span style={{ fontSize: '7px', opacity: 0.8 }}>Max 45 cm</span>
+                    <span style={{ fontSize: '7px', opacity: 0.85 }}>Max 60 cm · Caution &gt;30</span>
                   </button>
                 </div>
               </div>
@@ -1042,6 +1095,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                   )}
                 </div>
                 <select
+                  value={findLandmarkIdx(originCoord)}
                   onChange={(e) => {
                     const idx = parseInt(e.target.value, 10);
                     if (!isNaN(idx) && activeLandmarks[idx] && onSetOriginCoord) {
@@ -1060,9 +1114,9 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                     cursor: 'pointer',
                   }}
                 >
-                  <option value="">Select Origin Landmark or Address...</option>
+                  <option value="custom">Custom Coordinates / Map Pin</option>
                   {activeLandmarks.map((lm, idx) => (
-                    <option key={lm.name} value={idx}>
+                    <option key={lm.name} value={String(idx)}>
                       {lm.name}
                     </option>
                   ))}
@@ -1097,6 +1151,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                   )}
                 </div>
                 <select
+                  value={findLandmarkIdx(destCoord)}
                   onChange={(e) => {
                     const idx = parseInt(e.target.value, 10);
                     if (!isNaN(idx) && activeLandmarks[idx] && onSetDestCoord) {
@@ -1115,9 +1170,9 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                     cursor: 'pointer',
                   }}
                 >
-                  <option value="">Select Destination Hub or Shelter...</option>
+                  <option value="custom">Custom Coordinates / Map Pin</option>
                   {activeLandmarks.map((lm, idx) => (
-                    <option key={lm.name} value={idx}>
+                    <option key={lm.name} value={String(idx)}>
                       {lm.name}
                     </option>
                   ))}
@@ -1152,11 +1207,21 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                 </button>
 
                 <button
-                  onClick={() => {
-                    const shelter = activeLandmarks.find((l) => l.name.includes('Hospital') || l.name.includes('Shelter'));
-                    if (shelter && onSetDestCoord) {
-                      onSetDestCoord(shelter.coord);
-                      onCalculateRoute(originCoord, shelter.coord, 'avoid_impassable', vehicleProfile);
+                  onClick={async () => {
+                    const shelters = activeLandmarks
+                      .filter((l) => l.name.includes('Hospital') || l.name.includes('Shelter') || l.name.includes('Rescue'))
+                      .map((l) => ({
+                        ...l,
+                        dist: Math.hypot(l.coord[0] - originCoord[0], l.coord[1] - originCoord[1]),
+                      }))
+                      .filter((l) => l.dist > 60)
+                      .sort((a, b) => a.dist - b.dist);
+                    if (shelters.length === 0) return;
+                    // Try shelters in ascending Euclidean distance until a flood-safe corridor is found
+                    for (const candidate of shelters) {
+                      if (onSetDestCoord) onSetDestCoord(candidate.coord);
+                      const res = await onCalculateRoute(originCoord, candidate.coord, 'flood_aware', vehicleProfile);
+                      if (res && res.route_found) break;
                     }
                   }}
                   style={{
@@ -1173,7 +1238,7 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
                     justifyContent: 'center',
                     gap: '4px',
                   }}
-                  title="Route to Nearest Emergency Relief Shelter"
+                  title="Find & route to the nearest passable Emergency Relief Shelter"
                 >
                   <ShieldCheck size={12} color="#38bdf8" />
                   <span>Nearest Shelter</span>
@@ -1181,84 +1246,158 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
               </div>
             </div>
 
-            {/* Active Route Result Card with Baseline Comparison */}
-            {activeRoute && (
-              <div style={{ background: '#0b1120', border: '1.5px solid #10b981', borderRadius: '8px', padding: '12px', boxShadow: '0 8px 24px rgba(16, 185, 129, 0.2)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <CheckCircle2 size={15} color="#10b981" />
-                    <span style={{ fontSize: '12px', fontWeight: 900, color: '#f8fafc' }}>
-                      {activeRoute.safety_status === 'SAFE' ? 'Flood-Safe Corridor Activated' : 'Safe Detour Around Floodwaters'}
+            {/* Active Route Result Card with Honest Passability & Baseline Comparison */}
+            {activeRoute && (() => {
+              const found = Boolean(activeRoute.route_found);
+              const baseFound = Boolean(activeRoute.baseline?.route_found ?? ((activeRoute.baseline?.distance_m ?? 0) > 0));
+              const baseDistKm = ((activeRoute.baseline?.distance_m ?? 0) / 1000).toFixed(1);
+              const baseMin = (activeRoute.baseline?.travel_time_min ?? 0).toFixed(1);
+              const baseMaxCm = activeRoute.baseline?.max_depth_m != null ? Math.round(activeRoute.baseline.max_depth_m * 100) : null;
+              const safeDistKm = ((activeRoute.total_distance_m ?? 0) / 1000).toFixed(1);
+              const safeMin = (activeRoute.estimated_travel_time_min ?? 0).toFixed(1);
+              const safeMaxCm = activeRoute.max_encountered_depth_m != null ? Math.round(activeRoute.max_encountered_depth_m * 100) : null;
+              const detourM = activeRoute.difference?.additional_distance_m ?? 0;
+              const detourMin = activeRoute.difference?.additional_travel_time_min ?? 0;
+              const isDetour = found && baseFound && (detourM > 15 || activeRoute.baseline?.is_passable === false);
+
+              return (
+                <div
+                  style={{
+                    background: '#0b1120',
+                    border: `1.5px solid ${found ? '#10b981' : '#ef4444'}`,
+                    borderRadius: '8px',
+                    padding: '12px',
+                    boxShadow: found ? '0 8px 24px rgba(16, 185, 129, 0.2)' : '0 8px 24px rgba(239, 68, 68, 0.18)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '6px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      {found ? <CheckCircle2 size={15} color="#10b981" /> : <AlertTriangle size={15} color="#ef4444" />}
+                      <span style={{ fontSize: '12px', fontWeight: 900, color: '#f8fafc' }}>
+                        {found
+                          ? (isDetour ? 'Safe Detour Around Floodwaters' : 'Flood-Safe Corridor Activated')
+                          : 'No Safe Passable Route Found'}
+                      </span>
+                    </div>
+                    <span
+                      style={{
+                        fontSize: '9px',
+                        background: found ? '#064e3b' : '#7f1d1d',
+                        color: found ? '#34d399' : '#fecaca',
+                        padding: '2px 6px',
+                        borderRadius: '4px',
+                        fontWeight: 800,
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {found ? activeRoute.safety_status : 'NO SAFE ROUTE'}
                     </span>
                   </div>
-                  <span style={{ fontSize: '9px', background: '#064e3b', color: '#34d399', padding: '2px 6px', borderRadius: '4px', fontWeight: 800 }}>
-                    100% PASSABLE
-                  </span>
-                </div>
 
-                {/* Baseline Shortest vs Flood-Safe Detour Comparison */}
-                <div style={{ background: '#090d16', border: '1px solid #1e293b', borderRadius: '6px', padding: '8px', marginBottom: '8px' }}>
-                  <div style={{ fontSize: '9px', fontWeight: 800, color: '#38bdf8', marginBottom: '6px' }}>
-                    ⚖️ SHORTEST PATH vs. FLOOD-AWARE DETOUR
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                    <div style={{ background: '#1c1917', border: '1px solid #7f1d1d', borderRadius: '4px', padding: '6px' }}>
-                      <div style={{ fontSize: '8px', color: '#f87171', fontWeight: 700 }}>Direct (Shortest) Path</div>
-                      <div style={{ fontSize: '11px', fontWeight: 800, color: '#f8fafc', marginTop: '2px' }}>
-                        {((activeRoute.baseline?.distance_m || (activeRoute.total_distance_m * 0.85)) / 1000).toFixed(1)} km · {activeRoute.baseline?.travel_time_min || 6} min
-                      </div>
-                      <div style={{ fontSize: '8px', color: '#ef4444', fontWeight: 800, marginTop: '2px' }}>
-                        ⚠️ Submerged: {Math.round((activeRoute.baseline?.max_depth_m || 0.48) * 100)} cm
-                      </div>
+                  {/* Baseline Shortest vs Flood-Safe Detour Comparison */}
+                  <div style={{ background: '#090d16', border: '1px solid #1e293b', borderRadius: '6px', padding: '8px', marginBottom: '8px' }}>
+                    <div style={{ fontSize: '9px', fontWeight: 800, color: '#38bdf8', marginBottom: '6px' }}>
+                      ⚖️ SHORTEST PATH vs. FLOOD-AWARE ROUTE
                     </div>
-
-                    <div style={{ background: '#064e3b', border: '1px solid #059669', borderRadius: '4px', padding: '6px' }}>
-                      <div style={{ fontSize: '8px', color: '#34d399', fontWeight: 700 }}>Recommended Safe Route</div>
-                      <div style={{ fontSize: '11px', fontWeight: 800, color: '#f8fafc', marginTop: '2px' }}>
-                        {((activeRoute.total_distance_m || 2400) / 1000).toFixed(1)} km · {Math.round(activeRoute.estimated_travel_time_min || 8)} min
-                      </div>
-                      <div style={{ fontSize: '8px', color: '#a7f3d0', fontWeight: 800, marginTop: '2px' }}>
-                        ✅ Max Depth: {Math.round((activeRoute.max_encountered_depth_m || 0.02) * 100)} cm
-                      </div>
-                    </div>
-                  </div>
-                  {activeRoute.difference && (
-                    <div style={{ fontSize: '8px', color: '#94a3b8', marginTop: '4px', textAlign: 'center' }}>
-                      Safe Detour: +{((activeRoute.difference.additional_distance_m || 250) / 1000).toFixed(1)} km (+{activeRoute.difference.additional_travel_time_min || 2} min) to bypass submerged underpasses.
-                    </div>
-                  )}
-                </div>
-
-                {/* Step-by-Step Waypoint Guidance */}
-                <div style={{ marginBottom: '8px' }}>
-                  <div style={{ fontSize: '9px', fontWeight: 800, color: '#cbd5e1', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <Compass size={11} color="#34d399" />
-                    <span>Turn-by-Turn Waypoint Guidance</span>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '110px', overflowY: 'auto' }}>
-                    {activeRoute.itinerary && activeRoute.itinerary.map((step, idx) => (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
                       <div
-                        key={idx}
                         style={{
-                          background: '#0f172a',
-                          padding: '4px 6px',
+                          background: '#1c1917',
+                          border: `1px solid ${activeRoute.baseline?.is_passable === false || !baseFound ? '#7f1d1d' : '#334155'}`,
                           borderRadius: '4px',
-                          fontSize: '8px',
-                          color: '#e2e8f0',
-                          borderLeft: '2px solid #10b981',
+                          padding: '6px',
                         }}
                       >
-                        <span style={{ fontWeight: 800, color: '#34d399' }}>Step {idx + 1}:</span> {step}
+                        <div style={{ fontSize: '8px', color: activeRoute.baseline?.is_passable === false ? '#f87171' : '#94a3b8', fontWeight: 700 }}>
+                          Direct (Shortest) Path
+                        </div>
+                        <div style={{ fontSize: '11px', fontWeight: 800, color: '#f8fafc', marginTop: '2px' }}>
+                          {baseFound ? `${baseDistKm} km · ${baseMin} min` : 'Unreachable'}
+                        </div>
+                        <div style={{ fontSize: '8px', color: activeRoute.baseline?.is_passable === false ? '#ef4444' : '#cbd5e1', fontWeight: 800, marginTop: '2px' }}>
+                          {baseFound && baseMaxCm != null
+                            ? (activeRoute.baseline?.is_passable === false ? `⚠️ Flooded: ${baseMaxCm} cm` : `✓ Max Depth: ${baseMaxCm} cm`)
+                            : '⚠️ Network Disconnected'}
+                        </div>
                       </div>
-                    ))}
+
+                      <div
+                        style={{
+                          background: found ? '#064e3b' : '#450a0a',
+                          border: `1px solid ${found ? '#059669' : '#dc2626'}`,
+                          borderRadius: '4px',
+                          padding: '6px',
+                        }}
+                      >
+                        <div style={{ fontSize: '8px', color: found ? '#34d399' : '#fca5a5', fontWeight: 700 }}>
+                          Recommended Safe Route
+                        </div>
+                        <div style={{ fontSize: '11px', fontWeight: 800, color: '#f8fafc', marginTop: '2px' }}>
+                          {found ? `${safeDistKm} km · ${safeMin} min` : 'Blocked / None Found'}
+                        </div>
+                        <div style={{ fontSize: '8px', color: found ? '#a7f3d0' : '#fecaca', fontWeight: 800, marginTop: '2px' }}>
+                          {found && safeMaxCm != null
+                            ? `✅ Max Depth: ${safeMaxCm} cm`
+                            : '🚫 All Corridors Exceed Limit'}
+                        </div>
+                      </div>
+                    </div>
+                    {found && baseFound && detourM > 15 && (
+                      <div style={{ fontSize: '8px', color: '#94a3b8', marginTop: '4px', textAlign: 'center' }}>
+                        Flood Detour: +{(detourM / 1000).toFixed(2)} km (+{detourMin.toFixed(1)} min) to avoid flooded links.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Step-by-Step Waypoint Guidance */}
+                  <div style={{ marginBottom: '8px' }}>
+                    <div style={{ fontSize: '9px', fontWeight: 800, color: '#cbd5e1', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <Compass size={11} color={found ? '#34d399' : '#f87171'} />
+                      <span>{found ? 'Turn-by-Turn Waypoint Guidance' : 'Blocking & Hazard Diagnostic'}</span>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '120px', overflowY: 'auto' }}>
+                      {activeRoute.itinerary && activeRoute.itinerary.map((step, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            background: '#0f172a',
+                            padding: '4px 6px',
+                            borderRadius: '4px',
+                            fontSize: '8px',
+                            color: '#e2e8f0',
+                            borderLeft: `2px solid ${found ? '#10b981' : '#ef4444'}`,
+                          }}
+                        >
+                          <span style={{ fontWeight: 800, color: found ? '#34d399' : '#f87171' }}>Step {idx + 1}:</span> {step}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      fontSize: '9px',
+                      color: found ? '#cbd5e1' : '#fecaca',
+                      lineHeight: 1.4,
+                      background: found ? '#064e3b22' : '#7f1d1d33',
+                      border: `1px solid ${found ? '#059669' : '#ef4444'}`,
+                      padding: '6px 8px',
+                      borderRadius: '5px',
+                    }}
+                  >
+                    {found ? (
+                      <>
+                        ✅ <strong>Citizen Advisory:</strong> Follow the green highlighted corridor ({activeRoute.provenance_label}). Submerged and unverified road segments have been excluded.
+                      </>
+                    ) : (
+                      <>
+                        ⚠️ <strong>Safety Advisory:</strong> Do not attempt to drive or wade through deep floodwaters. Switch vehicle profile, move destination closer, or shelter in place until floodwaters recede.
+                      </>
+                    )}
                   </div>
                 </div>
-
-                <div style={{ fontSize: '9px', color: '#cbd5e1', lineHeight: 1.4, background: '#064e3b22', border: '1px solid #059669', padding: '6px 8px', borderRadius: '5px' }}>
-                  ✅ <strong>Citizen Advisory:</strong> Follow the glowing animated path with directional arrows on the map. All flooded bottlenecks have been avoided.
-                </div>
-              </div>
-            )}
+              );
+            })()}
           </>
         )}
       </div>

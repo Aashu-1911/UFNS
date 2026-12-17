@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -410,7 +411,10 @@ def process_roads(city: str, spec: dict, dem: np.ndarray, transform: rasterio.Af
     bounds = [min(x_c1, x_c2), min(y_r1, y_r2), max(x_c1, x_c2), max(y_r1, y_r2)]
 
     features = geojson.get("features", [])
-    for idx, feat in enumerate(features[:2000]):  # Index primary network
+    clipped_lines: list[tuple[int, dict[str, Any], list[tuple[float, float]]]] = []
+    vertex_counts: collections.Counter[tuple[float, float]] = collections.Counter()
+
+    for idx, feat in enumerate(features):
         geom_type = feat.get("geometry", {}).get("type")
         coords = feat.get("geometry", {}).get("coordinates", [])
         props = feat.get("properties", {})
@@ -419,66 +423,124 @@ def process_roads(city: str, spec: dict, dem: np.ndarray, transform: rasterio.Af
             continue
 
         raw_utm_pts = [transformer.transform(lon, lat) for lon, lat in coords]
-        utm_pts = [pt for pt in raw_utm_pts if bounds[0] <= pt[0] <= bounds[2] and bounds[1] <= pt[1] <= bounds[3]]
+        utm_pts = [
+            (round(pt[0], 1), round(pt[1], 1))
+            for pt in raw_utm_pts
+            if bounds[0] <= pt[0] <= bounds[2] and bounds[1] <= pt[1] <= bounds[3]
+        ]
         if len(utm_pts) < 2:
             continue
 
-        start_id = f"N_{round(utm_pts[0][0], 1)}_{round(utm_pts[0][1], 1)}"
-        end_id = f"N_{round(utm_pts[-1][0], 1)}_{round(utm_pts[-1][1], 1)}"
+        clipped_lines.append((idx, props, utm_pts))
+        for pt in utm_pts:
+            vertex_counts[pt] += 1
+        # Force endpoints to always be graph nodes
+        vertex_counts[utm_pts[0]] += 1
+        vertex_counts[utm_pts[-1]] += 1
 
-        nodes[start_id] = {
-            "id": start_id,
-            "x": round(utm_pts[0][0], 2),
-            "y": round(utm_pts[0][1], 2),
-            "elevation_m": round(get_elev_at(utm_pts[0][0], utm_pts[0][1]), 2),
-        }
-        nodes[end_id] = {
-            "id": end_id,
-            "x": round(utm_pts[-1][0], 2),
-            "y": round(utm_pts[-1][1], 2),
-            "elevation_m": round(get_elev_at(utm_pts[-1][0], utm_pts[-1][1]), 2),
-        }
+    edge_counter = 0
+    adj_tmp: dict[str, list[str]] = collections.defaultdict(list)
 
-        length_m = sum(
-            math.hypot(utm_pts[i][0] - utm_pts[i - 1][0], utm_pts[i][1] - utm_pts[i - 1][1])
-            for i in range(1, len(utm_pts))
-        )
+    def _add_node(pt_xy: tuple[float, float]) -> str:
+        nid = f"N_{pt_xy[0]:.1f}_{pt_xy[1]:.1f}"
+        if nid not in nodes:
+            nodes[nid] = {
+                "id": nid,
+                "x": round(pt_xy[0], 2),
+                "y": round(pt_xy[1], 2),
+                "elevation_m": round(get_elev_at(pt_xy[0], pt_xy[1]), 2),
+            }
+        return nid
+
+    for osm_idx, props, utm_pts in clipped_lines:
         hw_type = props.get("highway", "primary")
-        speed_kmh = 50.0 if hw_type in ("motorway", "trunk") else 35.0 if hw_type == "primary" else 25.0
-        free_flow_time_s = (length_m / (speed_kmh * 1000.0 / 3600.0))
-
-        # Sample midpoint elevation
-        mid_pt = utm_pts[len(utm_pts) // 2]
-        mid_elev = get_elev_at(mid_pt[0], mid_pt[1])
-
+        speed_kmh = (
+            50.0 if hw_type in ("motorway", "trunk", "motorway_link", "trunk_link")
+            else 35.0 if hw_type in ("primary", "secondary", "primary_link", "secondary_link")
+            else 25.0
+        )
         road_name = props.get("name") or props.get("name:en") or f"{hw_type.replace('_', ' ').title()} Road"
 
-        edges.append({
-            "edge_id": f"R_{idx:05d}",
-            "from_node": start_id,
-            "to_node": end_id,
-            "highway": hw_type,
-            "name": road_name,
-            "length_m": round(length_m, 2),
-            "free_flow_time_s": round(free_flow_time_s, 1),
-            "midpoint_elevation_m": round(mid_elev, 2),
-            "wading_threshold_m": 0.20,  # B13 certified default
-            "osm_id": props.get("osm_id", idx),
-            "geometry": [[round(p[0], 2), round(p[1], 2)] for p in utm_pts],
-        })
+        # Split polyline at every shared OSM vertex (planar intersection/T-junction noding)
+        seg_pts: list[tuple[float, float]] = [utm_pts[0]]
+        for i in range(1, len(utm_pts)):
+            pt = utm_pts[i]
+            seg_pts.append(pt)
+            is_terminal = (i == len(utm_pts) - 1)
+            is_junction = vertex_counts[pt] >= 2
+            if is_terminal or is_junction:
+                if len(seg_pts) >= 2 and seg_pts[0] != seg_pts[-1]:
+                    length_m = sum(
+                        math.hypot(seg_pts[k][0] - seg_pts[k - 1][0], seg_pts[k][1] - seg_pts[k - 1][1])
+                        for k in range(1, len(seg_pts))
+                    )
+                    if length_m >= 1.0:
+                        start_id = _add_node(seg_pts[0])
+                        end_id = _add_node(seg_pts[-1])
+                        free_flow_time_s = length_m / (speed_kmh * 1000.0 / 3600.0)
+                        mid_pt = seg_pts[len(seg_pts) // 2]
+                        mid_elev = get_elev_at(mid_pt[0], mid_pt[1])
+                        edge_id = f"R_{edge_counter:05d}"
+                        edge_counter += 1
+                        edges.append({
+                            "edge_id": edge_id,
+                            "from_node": start_id,
+                            "to_node": end_id,
+                            "highway": hw_type,
+                            "name": road_name,
+                            "length_m": round(length_m, 2),
+                            "free_flow_time_s": round(free_flow_time_s, 1),
+                            "midpoint_elevation_m": round(mid_elev, 2),
+                            "wading_threshold_m": 0.30,  # ALIGNED WITH POLICY LIGHT_VEHICLE max_depth_m
+                            "osm_id": props.get("osm_id", osm_idx),
+                            "geometry": [[round(p[0], 2), round(p[1], 2)] for p in seg_pts],
+                        })
+                        adj_tmp[start_id].append(end_id)
+                        adj_tmp[end_id].append(start_id)
+                seg_pts = [pt]
+
+    # Connected-component analysis so routing snaps cleanly to main reachable component
+    visited: set[str] = set()
+    components: list[list[str]] = []
+    for nid in nodes:
+        if nid in visited:
+            continue
+        comp: list[str] = []
+        queue = collections.deque([nid])
+        visited.add(nid)
+        while queue:
+            u = queue.popleft()
+            comp.append(u)
+            for v in adj_tmp.get(u, ()):
+                if v not in visited:
+                    visited.add(v)
+                    queue.append(v)
+        components.append(comp)
+    components.sort(key=len, reverse=True)
+    main_comp_size = len(components[0]) if components else 0
+    for cid, comp in enumerate(components):
+        is_main = (cid == 0)
+        for nid in comp:
+            nodes[nid]["component_id"] = cid
+            nodes[nid]["is_main_component"] = is_main
 
     road_graph = {
         "city": city,
         "crs": spec["utm_crs"],
         "node_count": len(nodes),
         "edge_count": len(edges),
+        "component_count": len(components),
+        "main_component_node_count": main_comp_size,
         "nodes": nodes,
         "edges": edges,
     }
     with open(spec["out_dir"] / "road_graph.json", "w", encoding="utf-8") as f:
         json.dump(road_graph, f, indent=2)
 
-    print(f"        -> Road Graph: {len(nodes)} nodes, {len(edges)} edges -> road_graph.json")
+    print(
+        f"        -> Road Graph: {len(nodes)} nodes, {len(edges)} edges "
+        f"({len(components)} components, main={main_comp_size} nodes) -> road_graph.json"
+    )
     return road_graph
 
 

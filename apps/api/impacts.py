@@ -106,7 +106,22 @@ def grid_metadata() -> dict[str, Any]:
 @lru_cache(maxsize=4)
 def _road_network_cached(city_key: str) -> dict[str, Any]:
     road_file = PROCESSED_DIR / city_key / "road_graph.json"
-    grid_meta = grid_metadata()
+    grid_file = PROCESSED_DIR / city_key / "grid_spec.json"
+    if grid_file.exists():
+        gs = json.loads(grid_file.read_text(encoding="utf-8"))
+        b = gs["bounds"]
+        grid_meta = {
+            "width": gs["width"],
+            "height": gs["height"],
+            "cell_size_m": gs["cell_size_m"],
+            "crs": gs["crs_wkt_or_epsg"],
+            "origin_x": b[0],
+            "origin_y": b[1],
+            "domain_m": max(b[2] - b[0], b[3] - b[1]),
+            "bounds": b,
+        }
+    else:
+        grid_meta = grid_metadata()
     if road_file.exists():
         rg = json.loads(road_file.read_text(encoding="utf-8"))
         nodes = rg.get("nodes", {})
@@ -814,24 +829,29 @@ def compute_route_request(
         def find_nearest_node(pt: tuple[float, float]) -> str:
             px, py = pt[0], pt[1]
             cgx, cgy = int(px // 500), int(py // 500)
-            best_node, best_dist = None, 1e12
-            for r in range(1, 4):
+            best_any, d_any = None, 1e12
+            best_main, d_main = None, 1e12
+            for r in range(1, 6):
                 for dx in range(-r, r + 1):
                     for dy in range(-r, r + 1):
                         for nid, nx, ny in spatial_grid.get((cgx + dx, cgy + dy), []):
                             d = math.hypot(nx - px, ny - py)
-                            if d < best_dist:
-                                best_dist = d
-                                best_node = nid
-                if best_node is not None:
+                            if d < d_any:
+                                d_any, best_any = d, nid
+                            if nodes.get(nid, {}).get("is_main_component", True) and d < d_main:
+                                d_main, best_main = d, nid
+                if best_main is not None:
                     break
-            if not best_node:
+            if best_main is None:
                 for nid, n in nodes.items():
                     d = math.hypot(n["x"] - px, n["y"] - py)
-                    if d < best_dist:
-                        best_dist = d
-                        best_node = nid
-            return best_node or ""
+                    if d < d_any:
+                        d_any, best_any = d, nid
+                    if n.get("is_main_component", True) and d < d_main:
+                        d_main, best_main = d, nid
+            if best_main is not None and (best_any is None or d_main <= min(900.0, d_any + 400.0)):
+                return best_main
+            return best_any or ""
 
         orig_node = find_nearest_node((origin[0], origin[1]))
         dest_node = find_nearest_node((destination[0], destination[1]))
@@ -876,35 +896,51 @@ def compute_route_request(
                 return {
                     "route_found": False,
                     "length_m": 0.0,
+                    "distance_m": 0.0,
                     "travel_time_s": 0.0,
+                    "travel_time_min": 0.0,
                     "coordinates": [],
+                    "path_nodes": [],
                     "path_segment_ids": [],
                     "max_flood_depth_m": None,
+                    "max_depth_m": None,
                     "max_dv_m2s": None,
                     "is_passable": False,
                     "path_edges_count": 0,
+                    "blocked_details": [],
+                    "steps": [],
                 }
 
             path_edges: list[str] = []
+            path_nodes: list[str] = [dest_node]
             curr = dest_node
             while curr in prev:
                 u, eid = prev[curr]
                 path_edges.append(eid)
+                path_nodes.append(u)
                 curr = u
             path_edges.reverse()
+            path_nodes.reverse()
 
-            coords = [list(origin)]
+            coords: list[list[float]] = [list(origin)]
             total_len = 0.0
             total_time = 0.0
             max_depth = 0.0
             max_dv = 0.0
             all_passable = True
+            blocked_details: list[dict[str, Any]] = []
+            steps: list[dict[str, Any]] = []
 
-            for eid in path_edges:
+            for step_idx, eid in enumerate(path_edges):
                 e = edge_by_id[eid]
-                g = e.get("geometry", [])
+                u_node = path_nodes[step_idx]
+                g = list(e.get("geometry", []))
+                if u_node != e.get("from_node") and g:
+                    g.reverse()
                 for pt in g:
-                    coords.append(pt)
+                    if not coords or math.hypot(pt[0] - coords[-1][0], pt[1] - coords[-1][1]) > 0.2:
+                        coords.append([float(pt[0]), float(pt[1])])
+
                 e_len = float(e.get("length_m", 100.0))
                 e_time = float(e.get("free_flow_time_s", 15.0))
                 imp = impacts_dict.get(eid, {})
@@ -916,30 +952,108 @@ def compute_route_request(
                 )
                 if not haz["is_passable"]:
                     all_passable = False
+                    blocked_details.append({
+                        "name": e.get("name") or eid,
+                        "depth_m": round(float(d_m), 3) if d_m is not None else None,
+                        "classification": haz["classification"],
+                    })
                 if d_m is not None:
                     max_depth = max(max_depth, float(d_m))
                     max_dv = max(max_dv, float(d_m) * float(vel_ms))
                 total_len += e_len
-                total_time += e_time / max(0.20, haz["speed_factor"] if haz["speed_factor"] > 0 else 0.20)
+                seg_time = e_time / max(0.20, haz["speed_factor"] if haz["speed_factor"] > 0 else 0.20)
+                total_time += seg_time
 
-            coords.append(list(destination))
+                road_label = e.get("name") or f"{e.get('highway', 'road').replace('_', ' ').title()}"
+                d_cm = int(round((float(d_m) if d_m is not None else 0.0) * 100))
+                if steps and steps[-1]["name"] == road_label and steps[-1]["hazard"] == haz["classification"]:
+                    steps[-1]["length_m"] += e_len
+                    steps[-1]["max_depth_cm"] = max(steps[-1]["max_depth_cm"], d_cm)
+                else:
+                    steps.append({
+                        "name": road_label,
+                        "length_m": e_len,
+                        "max_depth_cm": d_cm,
+                        "hazard": haz["classification"],
+                    })
+
+            if not coords or math.hypot(destination[0] - coords[-1][0], destination[1] - coords[-1][1]) > 0.2:
+                coords.append(list(destination))
+
+            t_min = round(total_time / 60.0, 1) if total_len > 0 else 0.0
             return {
                 "route_found": True,
                 "length_m": round(total_len, 1),
+                "distance_m": round(total_len, 1),
                 "travel_time_s": round(total_time, 1),
+                "travel_time_min": t_min,
                 "coordinates": coords,
+                "path_nodes": path_nodes,
                 "path_segment_ids": path_edges,
                 "max_flood_depth_m": round(max_depth, 3),
+                "max_depth_m": round(max_depth, 3),
                 "max_dv_m2s": round(max_dv, 3),
                 "is_passable": all_passable and (max_depth <= depth_limit) and (max_dv <= dv_limit),
                 "path_edges_count": len(path_edges),
+                "blocked_details": blocked_details,
+                "steps": steps,
             }
 
         baseline_res = solve_dijkstra(flood_aware=False)
         flood_res = solve_dijkstra(flood_aware=True)
+        primary_res = baseline_res if mode == "baseline" else flood_res
 
-        detour_dist = max(0.0, flood_res["length_m"] - baseline_res["length_m"]) if flood_res["route_found"] and baseline_res["route_found"] else 0.0
-        detour_time = max(0.0, flood_res["travel_time_s"] - baseline_res["travel_time_s"]) if flood_res["route_found"] and baseline_res["route_found"] else 0.0
+        itinerary: list[str] = []
+        if mode != "baseline" and not flood_res["route_found"]:
+            if not baseline_res["route_found"]:
+                itinerary.append(
+                    "Origin and destination sit in disconnected road-network components "
+                    "(or outside connected OSM bridge coverage)."
+                )
+            else:
+                blocked_names = [b["name"] for b in baseline_res["blocked_details"][:3]]
+                max_blk_cm = int(round((baseline_res["max_flood_depth_m"] or 0.0) * 100))
+                itinerary.append(
+                    f"No passable detour exists for {prof_key} (limit {int(round(depth_limit * 100))} cm, "
+                    f"D*V <= {dv_limit:.2f} m2/s); shortest corridor sees {max_blk_cm} cm across "
+                    + (", ".join(blocked_names) if blocked_names else "connecting links")
+                    + "."
+                )
+        elif primary_res["route_found"]:
+            if mode != "baseline" and baseline_res["route_found"] and not baseline_res["is_passable"]:
+                blk_names = list(dict.fromkeys(b["name"] for b in baseline_res["blocked_details"]))[:2]
+                blk_cm = int(round((baseline_res["max_flood_depth_m"] or 0.0) * 100))
+                itinerary.append(
+                    f"Detoured around {len(baseline_res['blocked_details'])} flooded/unverified link(s) "
+                    f"(max {blk_cm} cm on {', '.join(blk_names) or 'direct corridor'})."
+                )
+            for s in primary_res["steps"][:8]:
+                dist_txt = f"{s['length_m'] / 1000.0:.2f} km" if s["length_m"] >= 1000 else f"{int(round(s['length_m']))} m"
+                itinerary.append(
+                    f"Continue along {s['name']} ({dist_txt}, max depth {s['max_depth_cm']} cm — {s['hazard']})."
+                )
+            if len(primary_res["steps"]) > 8:
+                rem_m = sum(s["length_m"] for s in primary_res["steps"][8:])
+                itinerary.append(
+                    f"Follow remaining {len(primary_res['steps']) - 8} road segments ({rem_m / 1000.0:.2f} km) to destination."
+                )
+
+        detour_dist = (
+            max(0.0, primary_res["length_m"] - baseline_res["length_m"])
+            if primary_res["route_found"] and baseline_res["route_found"]
+            else 0.0
+        )
+        detour_time = (
+            max(0.0, primary_res["travel_time_s"] - baseline_res["travel_time_s"])
+            if primary_res["route_found"] and baseline_res["route_found"]
+            else 0.0
+        )
+
+        safety_status = (
+            "SAFE" if (primary_res["route_found"] and primary_res["is_passable"])
+            else "NO_SAFE_ROUTE" if not primary_res["route_found"]
+            else "HAZARDOUS"
+        )
 
         return {
             "scenario_id": norm_sid,
@@ -952,24 +1066,22 @@ def compute_route_request(
             "origin": list(origin),
             "destination": list(destination),
             "baseline": baseline_res,
+            "baseline_waypoints": baseline_res["coordinates"],
             "flood_aware": flood_res,
-            "route_found": flood_res["route_found"],
-            "total_distance_m": flood_res["length_m"],
-            "estimated_travel_time_min": round(flood_res["travel_time_s"] / 60.0, 1),
-            "max_encountered_depth_m": flood_res["max_flood_depth_m"],
-            "max_encountered_dv_m2s": flood_res["max_dv_m2s"],
-            "safety_status": (
-                "SAFE" if (flood_res["route_found"] and flood_res["is_passable"])
-                else "NO_SAFE_ROUTE" if not flood_res["route_found"]
-                else "HAZARDOUS"
-            ),
-            "waypoints": flood_res["coordinates"],
+            "route_found": primary_res["route_found"],
+            "total_distance_m": primary_res["length_m"],
+            "estimated_travel_time_min": primary_res["travel_time_min"],
+            "max_encountered_depth_m": primary_res["max_flood_depth_m"],
+            "max_encountered_dv_m2s": primary_res["max_dv_m2s"],
+            "safety_status": safety_status,
+            "waypoints": primary_res["coordinates"],
+            "itinerary": itinerary,
             "comparison": {
                 "detour_distance_m": round(detour_dist, 1),
                 "detour_time_s": round(detour_time, 1),
                 "baseline_passable": baseline_res["is_passable"],
                 "flood_aware_passable": flood_res["is_passable"],
-                "status": "PASSABLE" if (flood_res["route_found"] and flood_res["is_passable"]) else "NO_SAFE_ROUTE",
+                "status": "PASSABLE" if (primary_res["route_found"] and primary_res["is_passable"]) else "NO_SAFE_ROUTE",
             },
             "validation_status": "NEEDS REVIEW",
         }

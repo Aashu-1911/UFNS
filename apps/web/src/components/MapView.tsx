@@ -583,8 +583,28 @@ export const MapView: React.FC<MapViewProps> = ({
     }
 
     // 6. LAYER E: Active Flood-Safe Navigation Route
-    if (activeRoute && activeRoute.waypoints && activeRoute.waypoints.length > 1) {
+    if (activeRoute && activeRoute.route_found && activeRoute.waypoints && activeRoute.waypoints.length > 1) {
       ctx.save();
+      // Optional baseline shortest-path dashed comparison overlay when detouring around floodwaters
+      if (
+        activeRoute.baseline_waypoints &&
+        activeRoute.baseline_waypoints.length > 1 &&
+        ((activeRoute.difference?.additional_distance_m ?? 0) > 25 || activeRoute.baseline?.is_passable === false)
+      ) {
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([6, 5]);
+        ctx.beginPath();
+        const [bx0, by0] = worldToScreen(activeRoute.baseline_waypoints[0][0], activeRoute.baseline_waypoints[0][1], gridMeta, transform, w, h);
+        ctx.moveTo(bx0, by0);
+        for (let i = 1; i < activeRoute.baseline_waypoints.length; i++) {
+          const [bx, by] = worldToScreen(activeRoute.baseline_waypoints[i][0], activeRoute.baseline_waypoints[i][1], gridMeta, transform, w, h);
+          ctx.lineTo(bx, by);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
       // Glowing green halo
       ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
       ctx.lineWidth = 10.0;
@@ -670,8 +690,8 @@ export const MapView: React.FC<MapViewProps> = ({
       }
 
       // Floating Destination Badge above Pin B
-      const distKm = ((activeRoute.total_distance_m || 2400) / 1000).toFixed(1);
-      const timeMin = Math.round(activeRoute.estimated_travel_time_min || 8);
+      const distKm = ((activeRoute.total_distance_m ?? 0) / 1000).toFixed(1);
+      const timeMin = (activeRoute.estimated_travel_time_min ?? 0).toFixed(1);
       const routeBadgeText = `🏁 ${distKm} km · ${timeMin} min (Safe Route)`;
       ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       const rtw = ctx.measureText(routeBadgeText).width;
@@ -686,10 +706,60 @@ export const MapView: React.FC<MapViewProps> = ({
       ctx.textBaseline = 'middle';
       ctx.fillText(routeBadgeText, destX, destY - 22);
       ctx.restore();
+    } else if (activeRoute && !activeRoute.route_found && originCoord && destCoord) {
+      // Blocked / NO_SAFE_ROUTE visualization: show baseline submerged path (if connected) or direct red warning link
+      ctx.save();
+      const [opx, opy] = worldToScreen(originCoord[0], originCoord[1], gridMeta, transform, w, h);
+      const [dpx, dpy] = worldToScreen(destCoord[0], destCoord[1], gridMeta, transform, w, h);
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
+      ctx.lineWidth = 3.0;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      if (activeRoute.baseline_waypoints && activeRoute.baseline_waypoints.length > 1) {
+        const [bx0, by0] = worldToScreen(activeRoute.baseline_waypoints[0][0], activeRoute.baseline_waypoints[0][1], gridMeta, transform, w, h);
+        ctx.moveTo(bx0, by0);
+        for (let i = 1; i < activeRoute.baseline_waypoints.length; i++) {
+          const [bx, by] = worldToScreen(activeRoute.baseline_waypoints[i][0], activeRoute.baseline_waypoints[i][1], gridMeta, transform, w, h);
+          ctx.lineTo(bx, by);
+        }
+      } else {
+        ctx.moveTo(opx, opy);
+        ctx.lineTo(dpx, dpy);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const [px, py, clr, lbl] of [[opx, opy, '#10b981', 'A'], [dpx, dpy, '#ef4444', 'B']] as const) {
+        ctx.fillStyle = clr;
+        ctx.beginPath();
+        ctx.arc(px, py, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lbl, px, py);
+      }
+
+      const warnText = '🚫 NO SAFE PASSABLE ROUTE';
+      ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      const wtw = ctx.measureText(warnText).width;
+      ctx.fillStyle = 'rgba(127, 29, 29, 0.95)';
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.4;
+      drawRoundedRect(ctx, dpx - wtw / 2 - 8, dpy - 32, wtw + 16, 20, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fecaca';
+      ctx.fillText(warnText, dpx, dpy - 22);
+      ctx.restore();
     }
 
     // Explicit Origin / Destination Pins if placed before computing route
-    if (!activeRoute && originCoord) {
+    if ((!activeRoute || (!activeRoute.route_found && !originCoord)) && originCoord) {
       const [opx, opy] = worldToScreen(originCoord[0], originCoord[1], gridMeta, transform, w, h);
       ctx.fillStyle = '#10b981';
       ctx.beginPath();

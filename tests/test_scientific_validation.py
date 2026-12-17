@@ -317,13 +317,13 @@ def test_15_scenario_validator_catches_errors_and_never_fakes_validated():
 
 
 def test_16_city_switching_isolation():
-    """Switching cities resets state, enforces exact road counts (1380 Vijayawada / 2000 Mumbai), and never mixes parameters."""
+    """Switching cities resets state, enforces exact planar road counts (2270 Vijayawada / 15874 Mumbai), and never mixes parameters."""
     try:
         r_vj = client.post("/api/v1/city/switch", json={"city_id": "VIJAYAWADA"})
         assert r_vj.status_code == 200
         act_vj = client.get("/api/v1/city/active").json()
         assert act_vj["active_city"] == "VIJAYAWADA"
-        assert act_vj["metadata"]["road_edges"] == 1380
+        assert act_vj["metadata"]["road_edges"] == 2270
         assert act_vj["metadata"]["drainage_conduits"] == 253
         assert act_vj["metadata"]["crs"] == "EPSG:32644"
 
@@ -336,7 +336,7 @@ def test_16_city_switching_isolation():
         assert r_mum.status_code == 200
         act_mum = client.get("/api/v1/city/active").json()
         assert act_mum["active_city"] == "MUMBAI"
-        assert act_mum["metadata"]["road_edges"] == 2000
+        assert act_mum["metadata"]["road_edges"] == 15874
         assert act_mum["metadata"]["crs"] == "EPSG:32643"
 
         fr_s4 = client.get("/api/v1/scenarios/S4/frame?lead=90").json()
@@ -362,3 +362,79 @@ def test_17_reproducibility_and_s3_s4_non_inversion():
     d_s4 = get_depth_grid("S4", 90, city_key="VIJAYAWADA")
     # S4 localized convective cloudburst core peak exceeds broad S3 at peak minute 90
     assert float(np.max(d_s4)) >= float(np.max(d_s3))
+
+
+def test_18_real_city_connected_safe_routing_and_detours():
+    """Planar road graph connects real city corridors, detours around flooded links, and rejects impassable floods."""
+    try:
+        # 1. Mumbai S3 t=90: Bandra Terminus -> BKC baseline crosses >0.30m water, flood_aware detours safely
+        assert client.post("/api/v1/city/switch", json={"city_id": "MUMBAI"}).status_code == 200
+        res_detour = client.post(
+            "/api/v1/routes",
+            json={
+                "scenario_id": "S3",
+                "lead": 90,
+                "origin": [274500.0, 2108500.0],
+                "destination": [277400.0, 2108800.0],
+                "mode": "flood_aware",
+                "vehicle_profile": "LIGHT_VEHICLE",
+            },
+        )
+        assert res_detour.status_code == 200
+        d = res_detour.json()
+        assert d["route_found"] is True
+        assert d["safety_status"] == "SAFE"
+        assert d["baseline"]["is_passable"] is False
+        assert d["baseline"]["max_flood_depth_m"] > 0.30
+        assert d["max_encountered_depth_m"] <= 0.30
+        assert d["total_distance_m"] > d["baseline"]["length_m"]
+        assert len(d["waypoints"]) > 10
+        assert len(d["itinerary"]) >= 2
+
+        # Verify oriented continuous path (no random jumps across graph edges)
+        wps = d["waypoints"]
+        internal_jumps = [
+            float(np.hypot(wps[i][0] - wps[i - 1][0], wps[i][1] - wps[i - 1][1]))
+            for i in range(2, len(wps) - 2)
+        ]
+        assert max(internal_jumps) < 600.0
+
+        # 2. Mumbai S4 t=90: Extreme inundation returns honest NO_SAFE_ROUTE with empty waypoints
+        res_blocked = client.post(
+            "/api/v1/routes",
+            json={
+                "scenario_id": "S4",
+                "lead": 90,
+                "origin": [274500.0, 2108500.0],
+                "destination": [277400.0, 2108800.0],
+                "mode": "flood_aware",
+                "vehicle_profile": "LIGHT_VEHICLE",
+            },
+        )
+        assert res_blocked.status_code == 200
+        b = res_blocked.json()
+        assert b["route_found"] is False
+        assert b["safety_status"] == "NO_SAFE_ROUTE"
+        assert b["waypoints"] == []
+        assert b["max_encountered_depth_m"] is None
+
+        # 3. Vijayawada S1 t=50: PNBS -> GGH connects cleanly on mainland component
+        assert client.post("/api/v1/city/switch", json={"city_id": "VIJAYAWADA"}).status_code == 200
+        res_vj = client.post(
+            "/api/v1/routes",
+            json={
+                "scenario_id": "S1",
+                "lead": 50,
+                "origin": [462400.0, 1825200.0],
+                "destination": [463200.0, 1826400.0],
+                "mode": "flood_aware",
+                "vehicle_profile": "LIGHT_VEHICLE",
+            },
+        )
+        assert res_vj.status_code == 200
+        v = res_vj.json()
+        assert v["route_found"] is True
+        assert v["safety_status"] == "SAFE"
+        assert v["total_distance_m"] > 1000.0
+    finally:
+        client.post("/api/v1/city/switch", json={"city_id": "DEMO"})

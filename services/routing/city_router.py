@@ -81,22 +81,29 @@ def route_city_corridor(
     def nearest_node(pt: tuple[float, float]) -> str:
         px, py = pt
         cgx, cgy = int(px // 500), int(py // 500)
-        best, best_d = None, 1e12
-        for r in range(1, 5):
+        best_any, d_any = None, 1e12
+        best_main, d_main = None, 1e12
+        for r in range(1, 6):
             for dx in range(-r, r + 1):
                 for dy in range(-r, r + 1):
                     for nid, nx, ny in spatial_grid.get((cgx + dx, cgy + dy), []):
                         d = math.hypot(nx - px, ny - py)
-                        if d < best_d:
-                            best_d, best = d, nid
-            if best is not None:
+                        if d < d_any:
+                            d_any, best_any = d, nid
+                        if nodes.get(nid, {}).get("is_main_component", True) and d < d_main:
+                            d_main, best_main = d, nid
+            if best_main is not None:
                 break
-        if best is None:
+        if best_main is None:
             for nid, n in nodes.items():
                 d = math.hypot(n["x"] - px, n["y"] - py)
-                if d < best_d:
-                    best_d, best = d, nid
-        return best or ""
+                if d < d_any:
+                    d_any, best_any = d, nid
+                if n.get("is_main_component", True) and d < d_main:
+                    d_main, best_main = d, nid
+        if best_main is not None and (best_any is None or d_main <= min(900.0, d_any + 400.0)):
+            return best_main
+        return best_any or ""
 
     def edge_hazard(eid: str) -> dict[str, Any]:
         e = edge_by_id[eid]
@@ -153,21 +160,25 @@ def route_city_corridor(
     path_edges.reverse()
     path_nodes.reverse()
 
-    coords = [list(origin_utm)]
+    coords: list[list[float]] = [list(origin_utm)]
     tot_len = 0.0
     tot_time = 0.0
     max_d = 0.0
     max_dv = 0.0
-    for eid in path_edges:
+    for step_idx, eid in enumerate(path_edges):
         e = edge_by_id[eid]
-        for pt in e.get("geometry", []):
-            coords.append(pt)
+        u_node = path_nodes[step_idx]
+        geom_pts = list(e.get("geometry", []))
+        if u_node != e.get("from_node") and geom_pts:
+            geom_pts.reverse()
+        for pt in geom_pts:
+            if not coords or math.hypot(pt[0] - coords[-1][0], pt[1] - coords[-1][1]) > 0.2:
+                coords.append([float(pt[0]), float(pt[1])])
         tot_len += float(e.get("length_m", 100.0))
         haz = haz_cache.get(eid) or edge_hazard(eid)
         tot_time += float(e.get("free_flow_time_s", 15.0)) / max(0.25, haz["speed_factor"])
         # Re-read sampled max depth & dv
-        geom = e.get("geometry") or []
-        for pt in geom:
+        for pt in geom_pts:
             c = int((float(pt[0]) - xmin) / cell)
             r = int((ymax - float(pt[1])) / cell)
             if 0 <= r < height and 0 <= c < width and mask[r, c] == 1:

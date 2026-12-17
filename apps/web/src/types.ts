@@ -155,13 +155,28 @@ export interface RouteResponse {
   route_found: boolean;
   status?: string;
   mode?: string;
+  vehicle_profile?: string;
+  wading_threshold_m?: number;
   total_distance_m: number;
   estimated_travel_time_min: number;
-  max_encountered_depth_m: number;
+  max_encountered_depth_m: number | null;
   safety_status: string;
   policy_version?: string;
-  baseline?: { distance_m: number; travel_time_min: number; max_depth_m: number };
-  flood_aware?: { distance_m: number; travel_time_min: number; max_depth_m: number };
+  baseline?: {
+    route_found?: boolean;
+    distance_m: number;
+    travel_time_min: number;
+    max_depth_m: number | null;
+    is_passable?: boolean;
+  };
+  baseline_waypoints?: [number, number][];
+  flood_aware?: {
+    route_found?: boolean;
+    distance_m: number;
+    travel_time_min: number;
+    max_depth_m: number | null;
+    is_passable?: boolean;
+  };
   difference?: { additional_distance_m: number; additional_travel_time_min: number };
   waypoints: [number, number][];
   segments: {

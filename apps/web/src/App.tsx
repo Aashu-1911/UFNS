@@ -435,13 +435,22 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  // Track active route params to auto-refresh when scenario/lead changes manually
+  const lastRouteParamsRef = useRef<{
+    origin: [number, number];
+    destination: [number, number];
+    mode: string;
+    vehicleProfile: string;
+  } | null>(null);
+
   // Handle Route Calculation via backend /api/v1/routes
-  const handleCalculateRoute = async (
+  const handleCalculateRoute = useCallback(async (
     origin: [number, number],
     destination: [number, number],
     mode: string = 'flood_aware',
     vehicleProfile: string = 'LIGHT_VEHICLE'
-  ) => {
+  ): Promise<RouteResponse | null> => {
+    lastRouteParamsRef.current = { origin, destination, mode, vehicleProfile };
     try {
       const res = await fetch('/api/v1/routes', {
         method: 'POST',
@@ -457,29 +466,36 @@ export const App: React.FC = () => {
       });
       if (res.ok) {
         const routeData = await res.json();
-        const found = Boolean(routeData.route_found ?? routeData.flood_aware?.route_found ?? false);
+        const found = Boolean(routeData.route_found ?? false);
         const waypoints = found ? (routeData.waypoints || routeData.flood_aware?.coordinates || []) : [];
-        setActiveRoute({
+        const mapped: RouteResponse = {
           route_found: found,
           status: routeData.comparison?.status || (found ? 'PASSABLE' : 'NO_SAFE_ROUTE'),
-          mode: mode,
-          total_distance_m: routeData.total_distance_m ?? routeData.flood_aware?.length_m ?? 0,
-          estimated_travel_time_min: routeData.estimated_travel_time_min ?? Math.round((routeData.flood_aware?.travel_time_s || 0) / 60),
-          max_encountered_depth_m: routeData.max_encountered_depth_m ?? routeData.flood_aware?.max_flood_depth_m ?? 0.0,
+          mode: routeData.mode || mode,
+          vehicle_profile: routeData.vehicle_profile || vehicleProfile,
+          wading_threshold_m: routeData.wading_threshold_m ?? undefined,
+          total_distance_m: routeData.total_distance_m ?? (found ? routeData.flood_aware?.length_m : 0) ?? 0,
+          estimated_travel_time_min: routeData.estimated_travel_time_min ?? Math.round(((routeData.flood_aware?.travel_time_s || 0) / 60) * 10) / 10,
+          max_encountered_depth_m: found ? (routeData.max_encountered_depth_m ?? routeData.flood_aware?.max_flood_depth_m ?? 0.0) : null,
           safety_status: routeData.safety_status || (found ? 'SAFE' : 'NO_SAFE_ROUTE'),
           baseline: routeData.baseline ? {
-            distance_m: routeData.baseline.length_m ?? 0,
-            travel_time_min: Math.round((routeData.baseline.travel_time_s || 0) / 60),
-            max_depth_m: routeData.baseline.max_flood_depth_m ?? 0,
+            route_found: Boolean(routeData.baseline.route_found ?? (routeData.baseline.length_m > 0)),
+            distance_m: routeData.baseline.length_m ?? routeData.baseline.distance_m ?? 0,
+            travel_time_min: routeData.baseline.travel_time_min ?? Math.round(((routeData.baseline.travel_time_s || 0) / 60) * 10) / 10,
+            max_depth_m: routeData.baseline.max_flood_depth_m ?? routeData.baseline.max_depth_m ?? null,
+            is_passable: routeData.baseline.is_passable,
           } : undefined,
+          baseline_waypoints: routeData.baseline_waypoints || routeData.baseline?.coordinates || [],
           flood_aware: routeData.flood_aware ? {
+            route_found: Boolean(routeData.flood_aware.route_found),
             distance_m: routeData.flood_aware.length_m ?? 0,
-            travel_time_min: Math.round((routeData.flood_aware.travel_time_s || 0) / 60),
-            max_depth_m: routeData.flood_aware.max_flood_depth_m ?? 0,
+            travel_time_min: routeData.flood_aware.travel_time_min ?? Math.round(((routeData.flood_aware.travel_time_s || 0) / 60) * 10) / 10,
+            max_depth_m: routeData.flood_aware.max_flood_depth_m ?? null,
+            is_passable: routeData.flood_aware.is_passable,
           } : undefined,
           difference: routeData.comparison ? {
             additional_distance_m: routeData.comparison.detour_distance_m ?? 0,
-            additional_travel_time_min: Math.round((routeData.comparison.detour_time_s || 0) / 60),
+            additional_travel_time_min: Math.round(((routeData.comparison.detour_time_s || 0) / 60) * 10) / 10,
           } : undefined,
           waypoints,
           segments: routeData.segments || [],
@@ -492,12 +508,15 @@ export const App: React.FC = () => {
               : ['No safe passable corridor found under active flood hazard threshold.']
           ),
           provenance_label: routeData.validation_status || 'NEEDS REVIEW',
-        });
+        };
+        setActiveRoute(mapped);
+        return mapped;
       }
     } catch (e) {
       console.error('Route calculation error:', e);
     }
-  };
+    return null;
+  }, [activeScenarioId, currentLead]);
 
   // Canvas click handler when user drops pins on map
   const handleMapClickCoord = (coord: [number, number]) => {
@@ -535,6 +554,18 @@ export const App: React.FC = () => {
     loadFrame(activeScenarioId, currentLead, false);
   }, [currentLead, activeScenarioId, loadFrame]);
 
+  // Auto-refresh active route (debounced) when scenario or lead changes so route stays synced with flood state
+  useEffect(() => {
+    if (!lastRouteParamsRef.current) return;
+    const timer = window.setTimeout(() => {
+      const p = lastRouteParamsRef.current;
+      if (p) {
+        handleCalculateRoute(p.origin, p.destination, p.mode, p.vehicleProfile);
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeScenarioId, currentLead, handleCalculateRoute]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', background: '#030712', overflow: 'hidden' }}>
       {/* 1. Sleek Top Navigation Bar */}
@@ -543,6 +574,7 @@ export const App: React.FC = () => {
         onCityChange={(city) => {
           setActiveCity(city);
           setActiveRoute(null);
+          lastRouteParamsRef.current = null;
           frameCacheRef.current.clear();
           setBufferedLeads([]);
         }}
